@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Fetch the provider balance snapshot and show it on the 2.13" e-Paper HAT.
+"""Fetch the normalized quota snapshot and show it on the 2.13" e-Paper HAT.
 
-Data source: dsh-balance host shim on this machine (balance-service/host-shim.mjs),
-which in turn queries the LiteLLM gateway with local fallbacks.
+Data source: ai-balance-service on this machine (separate repo/container),
+default http://127.0.0.1:4120/quota.
 
 Run once (designed for a systemd timer):
     python3 display.py --once
@@ -57,11 +57,13 @@ def load_driver(version: str):
 
 def fetch_snapshot(base_url: str, timeout: int = FETCH_TIMEOUT) -> dict:
     request = urllib.request.Request(
-        f"{base_url.rstrip('/')}/api/balance/snapshot",
+        f"{base_url.rstrip('/')}/quota",
         headers={"accept": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+        payload = json.load(response)
+    providers = payload.get("providers") if isinstance(payload, dict) else None
+    return providers if isinstance(providers, dict) else payload
 
 
 _TRANSPOSE = {

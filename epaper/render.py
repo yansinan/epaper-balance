@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Render a dsh-balance snapshot onto the Waveshare 2.13" e-Paper (UC8151 3-color).
+"""Render an ai-balance-service quota snapshot onto the Waveshare 2.13" e-Paper (UC8151 3-color).
 
 Board: old Waveshare 2.13" e-Paper HAT (B) with a UC8151/IL0373-family
 212x104 three-color panel (epd2in13b_V3 driver). Two bit-planes are produced:
 normal text goes on the black plane, warning values go on the red plane using
-dsh-balance's own thresholds (wallet < 5 CNY, percent <= 20%).
+the historical dsh-balance thresholds (wallet < 5 CNY, percent <= 20%).
 
 Layouts (env EPD_LAYOUT):
   portrait   104x212, the default. The panel on this unit has 7 weak source
@@ -69,7 +69,7 @@ P_MM_VALUE_SIZE = 13
 P_ROW_TOPS = [28, 55, 95, 127, 159]  # DS, MM | row 88 in gap | SF, QW, GM
 
 NORMAL, WARN, DANGER = 0, 1, 2
-# Same thresholds as dsh-balance's client.js (MONEY_WARN/DANGER, PERCENT_WARN).
+# Same thresholds previously used by dsh-balance (MONEY_WARN/DANGER, PERCENT_WARN).
 MONEY_WARN = 5.0
 MONEY_DANGER = 1.0
 PERCENT_WARN = 20.0
@@ -122,7 +122,7 @@ def _money_severity(amount) -> int:
 
 
 def rows_from_snapshot(snapshot: dict) -> list[tuple[str, str, int]]:
-    """One (label, value, severity) row per provider, mirroring dsh-balance."""
+    """One (label, value, severity) row per provider."""
     rows: list[tuple[str, str, int]] = []
 
     # DeepSeek: account balance in CNY (wallets array)

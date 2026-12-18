@@ -1,30 +1,30 @@
 # epaper-balance
 
-在 Waveshare 2.13inch e-Paper HAT（实测为 UC8151 系列 212×104 三色板，跑 `epd2in13b_V3` 驱动；黑平面画正文，红平面画告警值）上显示各家模型账号余额/额度。
+Waveshare 2.13" e-Paper dashboard for AI provider balances, running on pi0wh.
 
-- 数据抓取**原样复用** [dsh-balance](https://github.com/yansinan/dsh-balance)：网关优先，回落本地 key、Qwen cookie / Mintgreen 备用账号 / `bl` CLI、MiniMax 平台探测、缓存与脱敏，全部来自它的 `index.js`，本仓库不重写任何 provider 逻辑。
-- 本仓库只加 `balance-service/host-shim.mjs`：给 dsh-balance 的 cordis 插件补一个最小宿主上下文，把它的 `/api/balance` 路由挂到普通 `node:http` 上，跑在 pi0wh 的 `node:20-alpine` 容器里（arm/v6）。
-- 服务常驻 pi0wh（`http://192.168.1.79:4120`），以后所有客户端都可以直接拉 `/api/balance/snapshot`。
-- `epaper/display.py` 每 10 分钟拉快照 → PIL 画 1-bit 双平面图 → 全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
+This repository is deliberately **e-Paper only**: hardware driver, layout/render,
+systemd timer and the small quota-fetching client. The provider aggregation and
+credential/service logic lives in the separate
+[`ai-balance-service`](https://github.com/yansinan/ai-balance-service) repository.
+No provider key, container, backend or `dsh-balance` code belongs here.
 
-## 架构
+## Architecture
 
 ```
-epaper/display.py (pi0wh host, python3 + GPIO, systemd timer 10min)
-   GET http://127.0.0.1:4120/api/balance/snapshot
-        │
-balance-service 容器 (node:20-alpine, pi0wh :4120)
-   host-shim.mjs ← import dsh-balance/index.js（原样）
-        │  gateway 优先，失败回落本地凭据
-LiteLLM gateway http://192.168.1.203/litellm/hermes
-        ├─ /balance/deepseek
-        ├─ /quota/minimax
-        ├─ /quota/stepfun
-        ├─ /quota/qwen
-        └─ /spend/gemini  (当前 nginx 403，显示 —)
+systemd epaper-balance.timer (every 10 min, pi0wh host)
+  → epaper/display.py
+      GET ${BALANCE_SERVICE_URL:-http://127.0.0.1:4120}/quota
+        │  ai-balance-service runs on pi0wh:4120 (separate repo/container)
+        │  and returns { schema, generatedAt, providers: {...} }
+      → flatten providers → render_planes → UC8151 3-color refresh → deep sleep
 ```
 
-## 屏幕显示（竖屏 104×212）
+`display.py` keeps `BALANCE_SERVICE_URL` configurable; the default targets the
+local ai-balance-service compatibility service on pi0wh. It no longer talks to
+LiteLLM or any provider directly, and this repo does not manage the backend
+container.
+
+## Display (portrait 104×212)
 
 ```
 LiteLLM
@@ -38,20 +38,20 @@ GM   —
           01:07
 ```
 
-竖屏排版是为了绕开这块旧面板的物理缺陷（见下节"面板弱通道"）：x=24..29 的弱带正好落在标签列(1..23)与数值列(31..102)之间的空白竖缝里，y=88 的弱行落在 MM 与 SF 两块之间的空隙。`EPD_LAYOUT=landscape` 可切回旧版 212×104 横屏（默认 `EPD_ROTATE=180` 只对横屏生效，竖屏默认 0）。
+- DS = DeepSeek balance (CNY)
+- MM = MiniMax Token Plan 5-hour / weekly remaining
+- SF = StepFun subscription credits remaining
+- QW = Qwen Token Plan remaining (`MG` = Mintgreen backup account)
+- GM = Gemini monthly budget remaining (`—` when unavailable)
+- `EPD_LAYOUT=landscape` switches back to 212×104 layout (`EPD_ROTATE=180` there only).
 
-- DS = DeepSeek 账户余额（CNY）
-- MM = MiniMax Token Plan 5 小时 / 周窗口剩余
-- SF = StepFun 订阅 Credits 剩余
-- QW = Qwen Token Plan 剩余（MG = Mintgreen 备用账号）
-- GM = Gemini 月度预算剩余（网关未挂 `/spend/gemini` 时显示 —）
+## Hardware and wiring
 
-## 硬件与接线
+Waveshare 2.13inch e-Paper HAT — the back only says `2.13inch e-Paper HAT`
+(no version); this unit is the UC8151 212×104 three-colour old version
+(`epd2in13b_V3` driver). Full refresh takes about 26–30 s.
 
-Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HAT`（无 V 号），实测是 **UC8151 系 212×104 三色老版**（FPC 型号 `WF10213C216`/WFT0213CZ16，`epd2in13b_V3` 驱动一次刷通，刷新时 BUSY 低约 26s）。
-8PIN 直插 40PIN 排针（Pi Zero 需焊排针，或 8PIN 排线）：
-
-| e-Paper | 树莓派 BCM GPIO | 40PIN 物理脚 |
+| e-Paper | Raspberry Pi BCM GPIO | 40-pin header |
 |---|---|---|
 | VCC | 3.3V | 1 |
 | GND | GND | 6 |
@@ -62,77 +62,47 @@ Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HA
 | RST | GPIO17 | 11 |
 | BUSY | GPIO24 | 18 |
 
-- SPI：`/boot/firmware/config.txt` 里 `dtparam=spi=on`（已启用），重启后存在 `/dev/spidev0.0`；`dtoverlay=nospi10` 只在 `[pi5]` 段，对 Pi Zero 无影响。
-- 依赖：`python3-pil`、`python3-spidev`、`python3-gpiozero`、`fonts-dejavu-core`（apt），用户 `dr` 在 `spi`/`gpio` 组。
-- 版本/驱动对应（`display.py` 的 `DRIVERS`，env `EPD_VERSION`）：
-  - `B_V3`（默认）→ `epd2in13b_V3`：212×104 UC8151 三色（黑+红两平面），**BUSY 低有效**（`while busy==0` 等刷新结束），全刷 ~26s
-  - `D` → `epd2in13d`：212×104 UC8151 黑白，BUSY 低有效
-  - `V3`/`V4` → `epd2in13_V3/V4`：250×122 SSD1680，**BUSY 高有效**（`while busy==1`）
-  - 踩过的坑：V4 驱动在板上表现为 init 卡死在复位后的 `ReadBusy`（因为 UC8151 空闲时 BUSY=1，被 SSD1680 驱动当成忙），`init_fast()` 能绕过但刷不出图——**BUSY 极性不匹配是版本判定信号**，不是接线问题。
-- 驱动 `epaper/waveshare_epd/` vendored 自官方仓库 [waveshare/e-Paper](https://github.com/waveshare/e-Paper)（`RaspberryPi_JetsonNano/python/lib/waveshare_epd`，2026-12-17 经 jsdelivr 取 master：`epdconfig.py`、`epd2in13b_V3.py`、`epd2in13d.py`、`epd2in13_V3.py`、`epd2in13_V4.py`、`epd2in13.py`，MIT）。
+- SPI: `dtparam=spi=on` in `/boot/firmware/config.txt`.
+- Packages: `python3-pil`, `python3-spidev`, `python3-gpiozero`, `fonts-dejavu-core`; user `dr` in `spi`/`gpio`.
+- Deps: `epd2in13b_V3` is the default; `EPD_VERSION=D` / `V3` / `V4` are supported.
+- Panel weak channels on this unit (physically fixed, not a rendering bug): RAM X 23..29, RAM X 79, RAM Y 88. Portrait layout keeps `GUTTER_X=(24,30)` empty and places `WEAK_ROW_Y=88` in the gap between the MM and SF blocks. Do not "fix" these; layout around them.
 
-## 面板弱通道（老面板物理缺陷，2026-12-18 网格测试定位）
+## Env / CLI
 
-这块二手老面板（FPC `WFT0213CZ16`）有固定的弱驱动通道，不是残影、不是渲染 bug：
-
-- **RAM X 23..29**：7 条源极列驱动不足。横屏显示时是一条贯穿全宽的 ~7px 横带（在 Rotate180 布局里盖住 QW 行下半截）；竖屏显示时是 x=24..29 的竖向弱带。
-- **RAM X 79**：1 条源极列弱（横屏时 y=24 那条线缺失）。
-- **RAM Y 88**：1 条栅极行弱（竖屏时 y=88 行）。
-
-定位方法：刷"白底+1px 外框+每 8px 横竖线"的网格图，照片用 PIL 取行/列亮度剖面数缺线和暗带（见 `docs/` 无独立脚本，命令记录在会话里）。实测三色全黑帧下弱带仍隐约可见（弱驱动而非断线）：弱列在浅底上写不上黑 -> 文字"被冲掉"，全黑时只是淡线。
-
-因此布局约束（`render.py` 顶部常量）：
-- 竖屏：`GUTTER_X=(24,30)` 保持空白；所有文字 x 范围避开 24..29（标签 ≤23，数值 ≥31，标题也从 x=30 起）。
-- 竖屏：`WEAK_ROW_Y=88` 落在 MM 与 SF 两个 block 之间的空隙（`P_ROW_TOPS=[28,55,95,127,159]`）。
-- 若换一块完好面板，这两条约束可以直接删掉。
-
-## Docker（pi0wh / ARMv6）
-
-Docker 官方包已不支持 ARMv6，所以用 Raspbian trixie 自带的 armhf 包：
+| Variable | Default | Meaning |
+|---|---|---|
+| `BALANCE_SERVICE_URL` | `http://127.0.0.1:4120` | ai-balance-service base URL |
+| `EPD_VERSION` | `B_V3` | panel driver |
+| `EPD_LAYOUT` | `portrait` | `portrait` or `landscape` |
+| `EPD_ROTATE` | portrait `0`, landscape `180` | rotation before refresh |
+| `EPD_CLEAR_EVERY` | `6` | clear every N frames |
+| `EPD_FORCE_REFRESH_SECONDS` | `86400` | refresh even if unchanged |
 
 ```sh
-sudo apt-get install -y docker.io docker-compose
-sudo usermod -aG docker dr        # 重新登录后免 sudo
-sudo systemctl enable --now docker
-docker pull node:20-alpine        # 官方镜像带 linux/arm/v6
+# Preview without touching the panel
+python3 epaper/display.py --preview /tmp/preview.png
+# One refresh (systemd unit calls --once)
+python3 epaper/display.py --once
 ```
 
-容器不自定义镜像：`node:20-alpine` 直接挂载 `balance-service/`（shim）和 `/home/dr/dsh-balance`（index.js）运行。
+## Deploy to pi0wh
 
-## 部署
+`scripts/deploy.sh` only syncs the e-Paper files and installs the timer; it never
+touches ai-balance-service or its container.
 
 ```sh
-./scripts/deploy.sh                 # rsync 到 dr@192.168.1.79 + docker compose up + 装 timer
+./scripts/deploy.sh                 # dr@192.168.1.79 -> /home/dr/epaper-balance
 ```
 
-凭据（本地回退；网关优先，可全空）：
-- `~/.config/balance-service/credentials.env`（chmod 600），参考 `balance-service/credentials.env.example`
-- Qwen cookie 文件 `~/.dsh/qwen-console-cookie`、`~/.dsh/qwen-console-cookie-mintgreen`
-- `deploy.sh` 只创建空占位文件，真实值需手动放（从持有凭据的机器 scp）。
+This repository is deployed as a plain directory on pi0wh (the frontend checkout
+there is not required to be a git worktree); the service is deployed independently
+from ai-balance-service.
 
-## 接口
+## Files
 
-- `GET http://192.168.1.79:4120/healthz` → `{"ok":true,"routes":["/api/balance"]}`
-- `GET http://192.168.1.79:4120/api/balance/snapshot` → dsh-balance 快照 JSON
-- `GET .../api/balance/snapshot?refresh=1` → 跳过 60s 缓存
-
-## 文件
-
-- `compose.yaml` — `node:20-alpine` 运行 balance-service
-- `balance-service/host-shim.mjs` — dsh-balance 宿主 shim（只提供 ctx + HTTP 外壳）
-- `epaper/display.py` — 取快照 + 刷屏（支持 `--preview out.png`、`--loop SECONDS`）
-- `epaper/render.py` — 渲染（默认竖屏 104×212；`EPD_LAYOUT=landscape` 可切 212×104）
-- `epaper/waveshare_epd/` — 官方驱动
-- `systemd/epaper-balance.service` + `.timer` — 每 10 分钟刷一次
-- `scripts/deploy.sh` — 部署脚本
-
-## 注意
-
-- 墨水屏建议 ≥180s 刷新间隔；默认 10 分钟一次全刷（清屏）+ `sleep()` 深睡。
-- pi0wh 无中文字体，界面全 ASCII。
-- 每次刷新前先 `Clear()` 清底再 `display()`（避免残影灰带），整轮约 60–70s；systemd oneshot `TimeoutStartSec=120` 兜底 BUSY 卡死。
-- 横屏布局时屏幕在壳里是倒装的：`EPD_ROTATE=180`（横屏默认）在刷屏前翻转两个平面；竖屏默认 0；`EPD_ROTATE` 支持 0/90/180/270。竖屏需把设备立起来放（实测照片确认正立）。
-- 告警色用面板红平面：沿用 dsh-balance 阈值（DeepSeek/Gemini <5 元、百分比 ≤20% 显示红色；<1 元 / 0% 红色加粗）。
-- dsh-balance 升到 v1.9.0：新增 `gateway/quota_all.py`（LiteLLM 里挂 `/quota/all` 一次返回各家原始响应，别名 `/quota`，nginx 60s 共享缓存）和无前缀额度端点；`/quota/all` 与 `/spend/gemini` 需重启 serverhome 的 LiteLLM 后才会出现。
-- `/spend/gemini` 经 nginx 403（serverhome 侧需加 location 放行），修好后 GM 行自动出现金额。
-- 4120 端口绑定在 LAN 上（0.0.0.0），仅家庭内网可见；余额数据不是密钥，但如不放心可改 compose 的 ports 绑定。
+- `epaper/display.py` — fetch `/quota`, flatten, render, panel refresh, systemd timer entry
+- `epaper/render.py` — 104×212 portrait / 212×104 landscape renderer
+- `epaper/waveshare_epd/` — vendored Waveshare drivers (MIT)
+- `systemd/epaper-balance.service` + `.timer` — every 10 minutes
+- `scripts/deploy.sh` — rsync epaper files + install timer
+- `skills/epaper-balance/` — project skill for e-Paper operation
