@@ -56,17 +56,20 @@ RULE_Y = 14
 
 # portrait metrics
 P_MARGIN = 2
-P_LABEL_X = 1      # labels (bold 11, max 22px) stay left of the weak gutter
+P_LABEL_X = 2      # left margin 2px; bold-11 MM (22px) spans x2..23, clear of gutter
 P_VALUE_X = 31     # values start right of the gutter (x 24..29 empty)
 P_TITLE_X = 30     # title lives in the right column; avoids the gutter too
 P_TITLE_Y = 2
 P_RULE_Y = 18
 P_CLOCK_Y = 193
-P_TITLE_SIZE = 11
+P_TITLE_SIZE = 10
 P_LABEL_SIZE = 11
 P_VALUE_SIZE = 16
 P_MM_VALUE_SIZE = 13
 P_ROW_TOPS = [28, 55, 95, 127, 159]  # DS, MM | row 88 in gap | SF, QW, GM
+# Bump whenever the visual style changes (fonts, positions, masks) so the
+# skip-if-unchanged logic in display.py knows the on-panel frame is stale.
+RENDER_REVISION = "portrait-4"
 
 NORMAL, WARN, DANGER = 0, 1, 2
 # Same thresholds as dsh-balance's client.js (MONEY_WARN/DANGER, PERCENT_WARN).
@@ -217,8 +220,11 @@ def _render_portrait(snapshot: dict) -> tuple[Image.Image, Image.Image]:
     value_font = _font(FONT_REG, P_VALUE_SIZE)
     mm_font = _font(FONT_REG, P_MM_VALUE_SIZE)
 
-    black_draw.text((P_TITLE_X, P_TITLE_Y), "LiteLLM", font=title_font, fill=0)
-    black_draw.line([(P_TITLE_X, P_RULE_Y), (WIDTH - P_MARGIN, P_RULE_Y)], fill=0, width=1)
+    # Title centred on the full 104px canvas (bold 10 "LiteLLM" is 44px wide →
+    # x 30..74, which stays clear of the x24..29 weak gutter).
+    black_draw.text((WIDTH // 2, P_TITLE_Y), "LiteLLM", font=title_font, fill=0, anchor="ma")
+    # Rule spans the whole width; the weak gutter leaves a natural 6px gap.
+    black_draw.line([(P_MARGIN, P_RULE_Y), (WIDTH - P_MARGIN, P_RULE_Y)], fill=0, width=1)
     clock_font = _font(FONT_REG, 10)
     black_draw.text((WIDTH - P_MARGIN, P_CLOCK_Y), _fetched_clock(snapshot), font=clock_font, fill=0, anchor="ra")
 
@@ -263,10 +269,28 @@ def _render_landscape(snapshot: dict) -> tuple[Image.Image, Image.Image]:
     return black, red
 
 
+def _mask_weak_channels(image: Image.Image) -> Image.Image:
+    """Force this panel's weak channels to white so they are never driven dark.
+
+    Measured on this unit: RAM X 24..29 (7 weak source columns) and X 79,
+    RAM Y 88. On a white background those channels can leave a faint grey
+    stripe; keeping every pixel there pure white (never asking the weak
+    drivers to turn dark) avoids that artifact and the half-written glyphs.
+    """
+    if os.environ.get("EPD_MASK_WEAK", "1") == "0" or LAYOUT != "portrait":
+        return image
+    draw = ImageDraw.Draw(image)
+    draw.rectangle([GUTTER_X[0], 0, GUTTER_X[1] - 1, image.height - 1], fill=255)
+    draw.line([(79, 0), (79, image.height - 1)], fill=255)
+    draw.line([(0, WEAK_ROW_Y), (image.width - 1, WEAK_ROW_Y)], fill=255)
+    return image
+
+
 def render_planes(snapshot: dict) -> tuple[Image.Image, Image.Image]:
     """Draw the 5-provider board as 1-bit (black plane, red plane) images."""
     if LAYOUT == "portrait":
-        return _render_portrait(snapshot)
+        black, red = _render_portrait(snapshot)
+        return _mask_weak_channels(black), _mask_weak_channels(red)
     return _render_landscape(snapshot)
 
 

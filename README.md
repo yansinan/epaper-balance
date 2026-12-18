@@ -5,7 +5,8 @@
 - 数据抓取**原样复用** [dsh-balance](https://github.com/yansinan/dsh-balance)：网关优先，回落本地 key、Qwen cookie / Mintgreen 备用账号 / `bl` CLI、MiniMax 平台探测、缓存与脱敏，全部来自它的 `index.js`，本仓库不重写任何 provider 逻辑。
 - 本仓库只加 `balance-service/host-shim.mjs`：给 dsh-balance 的 cordis 插件补一个最小宿主上下文，把它的 `/api/balance` 路由挂到普通 `node:http` 上，跑在 pi0wh 的 `node:20-alpine` 容器里（arm/v6）。
 - 服务常驻 pi0wh（`http://192.168.1.79:4120`），以后所有客户端都可以直接拉 `/api/balance/snapshot`。
-- `epaper/display.py` 每 10 分钟拉快照 → PIL 画 1-bit 双平面图 → 全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
+- `epaper/display.py` 每 10 分钟拉快照 → 与上帧指纹比对（数值/告警等级/布局/渲染版本，不含时钟）→ **没变化就跳过、不碰屏**；有变化才 PIL 渲染并全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
+- 全刷不做逐帧 `Clear()`（省 ~28s）：每 6 次**实际刷屏**才清底一次（`EPD_CLEAR_EVERY=6`）；数值长期不变时每 24 小时强制刷一次（`EPD_FORCE_REFRESH_SECONDS=86400`），`--force` / `EPD_FORCE=1` 可随时强刷。
 
 ## 架构
 
@@ -38,7 +39,9 @@ GM   —
           01:07
 ```
 
-竖屏排版是为了绕开这块旧面板的物理缺陷（见下节"面板弱通道"）：x=24..29 的弱带正好落在标签列(1..23)与数值列(31..102)之间的空白竖缝里，y=88 的弱行落在 MM 与 SF 两块之间的空隙。`EPD_LAYOUT=landscape` 可切回旧版 212×104 横屏（默认 `EPD_ROTATE=180` 只对横屏生效，竖屏默认 0）。
+竖屏排版是为了绕开这块旧面板的物理缺陷（见下节“面板弱通道”）：x=24..29 的弱带正好落在标签列(x2..23)与数值列(31..102)之间的空白竖缝里，y=88 的弱行落在 MM 与 SF 两块之间的空隙。`EPD_LAYOUT=landscape` 可切回旧版 212×104 横屏（默认 `EPD_ROTATE=180` 只对横屏生效，竖屏默认 0）。
+
+排版参数：标题 `LiteLLM` 10px 粗体、按 104px 全宽居中（anchor `ma` 于 x=52，实际墨迹 x30..74，左右各留 30px，不碰弱带）；分割线整宽 x2..101（弱带自然断 6px）；标签 DS/MM/SF/QW/GM 为 11px 粗体、x=2（墨迹 x3..22，左边留 3px 不被屏幕边缘裁字）；数值 16px（MM 两行 13px）。修改任何视觉样式后要把 `render.py` 的 `RENDER_REVISION` 加一，否则“无变化跳过”会认为画面未变。
 
 - DS = DeepSeek 账户余额（CNY）
 - MM = MiniMax Token Plan 5 小时 / 周窗口剩余
@@ -82,8 +85,11 @@ Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HA
 定位方法：刷"白底+1px 外框+每 8px 横竖线"的网格图，照片用 PIL 取行/列亮度剖面数缺线和暗带（见 `docs/` 无独立脚本，命令记录在会话里）。实测三色全黑帧下弱带仍隐约可见（弱驱动而非断线）：弱列在浅底上写不上黑 -> 文字"被冲掉"，全黑时只是淡线。
 
 因此布局约束（`render.py` 顶部常量）：
-- 竖屏：`GUTTER_X=(24,30)` 保持空白；所有文字 x 范围避开 24..29（标签 ≤23，数值 ≥31，标题也从 x=30 起）。
+- 竖屏：`GUTTER_X=(24,30)` 保持空白；所有文字 x 范围避开 24..29（标签 ≤23，数值 ≥31，标题居中落在 30..74）。
 - 竖屏：`WEAK_ROW_Y=88` 落在 MM 与 SF 两个 block 之间的空隙（`P_ROW_TOPS=[28,55,95,127,159]`）。
+- `_mask_weak_channels()` 默认把 x24–29、x79、y88 在黑白/红两个平面**强制写白**（`EPD_MASK_WEAK=0` 可关），不向弱驱动列要黑；穿过 x79 的字会少 1px 列。
+- 该弱带在全白相位会逐渐消失、全刷结束仍留淡灰线：实测 `Clear`×2 + `display`×2、以及 mask 成纯白都不能消除，所以不必反复重刷；竖屏里它与文字重叠可接受。
+- 8pin 模块没有 MISO，SPI 读寄存器（`0x81`/`0x82` 等）恒为 0。UC8151D `0x82 VCOM_DC` 每档 0.05V（-0.10..-3.05V），但社区资料称主要在寄存器 LUT 模式生效，OTP 波形（本驱动 `0x00 0x0F`）下未必有效，且 `reset()` 即恢复默认——实验帧需拍照对比后再决定是否常态化。
 - 若换一块完好面板，这两条约束可以直接删掉。
 
 ## Docker（pi0wh / ARMv6）
@@ -120,7 +126,7 @@ docker pull node:20-alpine        # 官方镜像带 linux/arm/v6
 
 - `compose.yaml` — `node:20-alpine` 运行 balance-service
 - `balance-service/host-shim.mjs` — dsh-balance 宿主 shim（只提供 ctx + HTTP 外壳）
-- `epaper/display.py` — 取快照 + 刷屏（支持 `--preview out.png`、`--loop SECONDS`）
+- `epaper/display.py` — 取快照 + 刷屏（`--preview out.png`、`--loop SECONDS`、`--force` 忽略无变化跳过）
 - `epaper/render.py` — 渲染（默认竖屏 104×212；`EPD_LAYOUT=landscape` 可切 212×104）
 - `epaper/waveshare_epd/` — 官方驱动
 - `systemd/epaper-balance.service` + `.timer` — 每 10 分钟刷一次
@@ -128,9 +134,10 @@ docker pull node:20-alpine        # 官方镜像带 linux/arm/v6
 
 ## 注意
 
-- 墨水屏建议 ≥180s 刷新间隔；默认 10 分钟一次全刷（清屏）+ `sleep()` 深睡。
+- 墨水屏建议 ≥180s 刷新间隔；默认每 10 分钟 tick 一次，但**数值没变就不刷**（打印 `unchanged, skip display`，约 3s 退出）；变化才刷，之后 `sleep()` 深睡。
 - pi0wh 无中文字体，界面全 ASCII。
-- 每次刷新前先 `Clear()` 清底再 `display()`（避免残影灰带），整轮约 60–70s；systemd oneshot `TimeoutStartSec=120` 兜底 BUSY 卡死。
+- 三色全刷波形约 28.6s 无法压缩，**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：逐帧 Clear 约 69s；默认每 6 次实际刷屏才清底一次 → 约 40s/帧。systemd oneshot `TimeoutStartSec=120` 兜底 BUSY 卡死。
+- 环境变量：`EPD_CLEAR_EVERY`(6)、`EPD_MASK_WEAK`(1)、`EPD_FORCE_REFRESH_SECONDS`(86400)、`EPD_FORCE`(1=忽略跳过)、`EPD_LAYOUT`、`EPD_ROTATE`、`EPD_VERSION`、`BALANCE_SERVICE_URL`。跳过状态存 `~/.cache/epaper-balance/last-frame.json`，清底计数存 `frame-count`。
 - 横屏布局时屏幕在壳里是倒装的：`EPD_ROTATE=180`（横屏默认）在刷屏前翻转两个平面；竖屏默认 0；`EPD_ROTATE` 支持 0/90/180/270。竖屏需把设备立起来放（实测照片确认正立）。
 - 告警色用面板红平面：沿用 dsh-balance 阈值（DeepSeek/Gemini <5 元、百分比 ≤20% 显示红色；<1 元 / 0% 红色加粗）。
 - dsh-balance 升到 v1.9.0：新增 `gateway/quota_all.py`（LiteLLM 里挂 `/quota/all` 一次返回各家原始响应，别名 `/quota`，nginx 60s 共享缓存）和无前缀额度端点；`/quota/all` 与 `/spend/gemini` 需重启 serverhome 的 LiteLLM 后才会出现。

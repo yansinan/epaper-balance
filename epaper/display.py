@@ -39,7 +39,16 @@ DEFAULT_VERSION = os.environ.get("EPD_VERSION", "B_V3")
 # Landscape canvas is rotated 180 (board sits upside-down in its case);
 # portrait canvas maps 1:1 to the native panel axes when the board stands upright.
 ROTATE = os.environ.get("EPD_ROTATE", "0" if LAYOUT == "portrait" else "180")
+# A full 3-colour refresh costs ~28 s of BUSY wait, so Clear() on every frame
+# doubles the update time (~62 s → ~34 s without it). Clear every N frames
+# instead (default N=6 → once an hour at the 10-minute timer period).
+CLEAR_EVERY = max(1, int(os.environ.get("EPD_CLEAR_EVERY", "6") or "6"))
 FETCH_TIMEOUT = 60
+COUNTER_FILE = Path(os.path.expanduser("~/.cache/epaper-balance/frame-count"))
+STATE_FILE = Path(os.path.expanduser("~/.cache/epaper-balance/last-frame.json"))
+# Refresh even when nothing changed after this long (e-paper burn-in rule: at
+# least once per 24h). Set EPD_FORCE_REFRESH_SECONDS=0 to refresh every tick.
+FORCE_REFRESH_SECONDS = int(os.environ.get("EPD_FORCE_REFRESH_SECONDS", str(24 * 3600)))
 
 # version -> (driver module, two-buffer display(black, red)?)
 DRIVERS = {
@@ -81,23 +90,72 @@ def _rotated(plane: Image.Image | None) -> Image.Image | None:
     return plane.transpose(transpose)
 
 
+def _should_clear() -> bool:
+    """True every CLEAR_EVERY-th frame (and on the very first frame)."""
+    if CLEAR_EVERY <= 1:
+        return True
+    try:
+        count = int(COUNTER_FILE.read_text().strip() or "0")
+    except (OSError, ValueError):
+        count = 0
+    count += 1
+    try:
+        COUNTER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        COUNTER_FILE.write_text(str(count))
+    except OSError:
+        return True
+    return count == 1 or count % CLEAR_EVERY == 0
+
+
 def show(black: Image.Image, red: Image.Image | None, version: str) -> None:
     module, two_buffer = load_driver(version)
     black = _rotated(black)
     red = _rotated(red)
     epd = module.EPD()
     epd.init()
-    # Clear first: the panel's previous image must be wiped before a full rewrite,
-    # otherwise transitions can leave gray ghost bands.
+    do_clear = _should_clear()
     if two_buffer:
-        epd.Clear()
+        if do_clear:
+            epd.Clear()
         red_plane = red if red is not None else Image.new("1", black.size, 255)
         epd.display(epd.getbuffer(black), epd.getbuffer(red_plane))
     else:
-        epd.Clear(0xFF)
+        if do_clear:
+            epd.Clear(0xFF)
         epd.display(epd.getbuffer(black))
     time.sleep(2)  # let the panel settle before deep sleep
     epd.sleep()
+
+
+def _frame_key(snapshot: dict | None, error: str | None) -> str:
+    """Everything the panel draws except the clock: rows + warning levels."""
+    if error is not None:
+        return json.dumps({"error": error, "layout": LAYOUT}, ensure_ascii=False)
+    from render import RENDER_REVISION, rows_from_snapshot  # noqa: PLC0415
+    rows = rows_from_snapshot(snapshot or {})
+    return json.dumps({"rows": rows, "layout": LAYOUT, "rev": RENDER_REVISION}, ensure_ascii=False)
+
+
+def _is_unchanged(key: str) -> bool:
+    """True if the panel already shows this exact frame and it is fresh enough."""
+    if FORCE_REFRESH_SECONDS <= 0 or os.environ.get("EPD_FORCE") == "1":
+        return False
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return False
+    if state.get("key") != key:
+        return False
+    age = time.time() - float(state.get("ts", 0))
+    return age < FORCE_REFRESH_SECONDS
+
+
+def _save_frame_key(key: str) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps({"key": key, "ts": time.time()}))
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -105,26 +163,34 @@ def main() -> int:
     parser.add_argument("--version", choices=sorted(DRIVERS), default=DEFAULT_VERSION)
     parser.add_argument("--once", action="store_true", help="draw one frame and exit (default)")
     parser.add_argument("--preview", metavar="OUT.png", help="write the rendered PNG and exit")
+    parser.add_argument("--force", action="store_true", help="refresh even if the frame is unchanged")
     parser.add_argument("--loop", type=int, metavar="SECONDS", help="keep refreshing in this process")
     args = parser.parse_args()
 
     while True:
         started = time.time()
+        error_message: str | None = None
+        snapshot: dict | None = None
         try:
             snapshot = fetch_snapshot(SERVICE_URL)
             black_plane, red_plane = render_planes(snapshot)
         except Exception as error:  # noqa: BLE001 - error frame beats a crash loop
-            message = f"{type(error).__name__}: {error}"
-            black_plane, red_plane = render_error_plane(message), None
-            print(f"ERROR {message}", flush=True)
+            error_message = f"{type(error).__name__}: {error}"
+            black_plane, red_plane = render_error_plane(error_message), None
+            print(f"ERROR {error_message}", flush=True)
 
         if args.preview:
             to_preview(black_plane, red_plane).save(args.preview)
             print(f"wrote {args.preview}", flush=True)
             return 0
 
-        show(black_plane, red_plane, args.version)
-        print(f"updated at {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+        key = _frame_key(snapshot, error_message)
+        if not (args.force or os.environ.get("EPD_FORCE") == "1") and _is_unchanged(key):
+            print(f"unchanged, skip display at {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+        else:
+            show(black_plane, red_plane, args.version)
+            _save_frame_key(key)
+            print(f"updated at {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
 
         if args.loop is None:
             return 0
