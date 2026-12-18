@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Fetch the provider balance snapshot and show it on the 2.13" e-Paper HAT.
 
-Data source: dsh-balance host shim on this machine (balance-service/host-shim.mjs),
-which in turn queries the LiteLLM gateway with local fallbacks.
+Data source: external balance snapshot service (ai-balance-service on this
+machine, http://127.0.0.1:4120/api/balance/snapshot), configured through
+BALANCE_SERVICE_URL. This repo only owns the e-ink display.
 
 Run once (designed for a systemd timer):
     python3 display.py --once

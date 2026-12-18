@@ -295,7 +295,7 @@ def render_planes(snapshot: dict) -> tuple[Image.Image, Image.Image]:
 
 
 def render_error_plane(message: str) -> Image.Image:
-    """Black plane frame saying the balance-service could not be reached."""
+    """Black plane frame saying the balance snapshot service could not be reached."""
     black = Image.new("1", (WIDTH, HEIGHT), 255)
     draw = ImageDraw.Draw(black)
     title_font = _font(FONT_BOLD, P_TITLE_SIZE if LAYOUT == "portrait" else TITLE_FONT_SIZE)
@@ -311,7 +311,7 @@ def render_error_plane(message: str) -> Image.Image:
 
     y = rule_y + 12
     max_width = WIDTH - 2 * margin
-    for line in ["balance-service", "unreachable"] + message.splitlines()[:2]:
+    for line in ["snapshot service", "unreachable"] + message.splitlines()[:2]:
         words = line.split()
         current = ""
         wrapped = [] if words else [line]

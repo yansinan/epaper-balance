@@ -1,4 +1,3 @@
 __pycache__/
 *.pyc
 *.png
-balance-service/credentials.env

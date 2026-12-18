@@ -12,7 +12,7 @@ metadata:
 
 # epaper-balance 项目技能
 
-本仓库 `/home/dr/workspace-hermes/epaper-balance` 是一个**独立 git 仓库**（嵌套在 `workspace-hermes` 下，但自身有 `.git`，与 dsh-balance 仓库无文件混放；dsh-balance 只是外部依赖，部署时单独同步到 pi 的 `/home/dr/dsh-balance` 并只读挂载进容器）。远端 `origin = git@github.com:yansinan/epaper-balance.git`（main 分支）；commit/push 前须得到用户明确批准。本技能已通过 symlink `~/.hermes/skills/epaper-balance` → 仓库 `skills/epaper-balance/` 注册，直接改仓库里的 SKILL.md 即生效。
+本仓库 `/home/dr/workspace-hermes/epaper-balance` 是一个**独立 git 仓库**（嵌套在 `workspace-hermes` 下，但自身有 `.git`）。**它只负责墨水屏显示**（渲染 + 刷新 + systemd 定时 + 部署）；余额抓取、缓存、凭据与脱敏已抽到 pi 上独立的 `ai-balance-service`（`/home/dr/ai-balance-service`，容器 `ai-balance-service`，`:4120`），本仓库不再包含 balance 逻辑/容器/凭据，只消费 `/api/balance/snapshot`。远端 `origin = git@github.com:yansinan/epaper-balance.git`（main 分支）；commit/push 前须得到用户明确批准。本技能已通过 symlink `~/.hermes/skills/epaper-balance` → 仓库 `skills/epaper-balance/` 注册，直接改仓库里的 SKILL.md 即生效。
 
 pi0wh 也在 tailnet 上（`100.66.66.79` / `pi0wh.tail2e6efb.ts.net`，Tailscale 1.106.6，按 pi0w 的官方 raspbian trixie 源安装）。
 
@@ -21,29 +21,27 @@ pi0wh 也在 tailnet 上（`100.66.66.79` / `pi0wh.tail2e6efb.ts.net`，Tailscal
 ## 架构（记住这个分工）
 
 ```
-epaper-balance（此仓库，独立）
-├─ balance-service/host-shim.mjs   最小 Node 宿主，挂 dsh-balance 的 /api/balance
-├─ compose.yaml                    node:20-alpine 容器（arm/v6），端口 4120
+epaper-balance（此仓库，独立，只做墨水屏）
 ├─ epaper/display.py               拉快照 → render → 刷屏（systemd timer 每 10min）
 ├─ epaper/render.py                PIL 渲染（默认竖屏 104×212，EPD_LAYOUT=landscape 可切横屏）
 ├─ epaper/waveshare_epd/           vendored 官方驱动
 ├─ systemd/epaper-balance.service  oneshot，带 SupplementaryGroups=gpio spi
-├─ systemd/epaper-balance.timer    每 10 分钟
-├─ scripts/deploy.sh               rsync 仓库 + dsh-balance 到 pi0wh，装 systemd
+├─ systemd/epaper-balance.timer    每 10 分钟 tick（无变化跳过）
+├─ scripts/deploy.sh               rsync epaper/ + 安装 systemd（不碰余额服务）
 └─ skills/epaper-balance/          本技能
 ```
 
-- 宿主 Python 独占 GPIO/SPI；容器只做 HTTP 取数。
-- 数据源：pi0wh 上容器 `http://127.0.0.1:4120/api/balance/snapshot`（`?refresh=1` 跳缓存），上游为 LiteLLM 网关 `http://192.168.1.203/litellm/hermes`。
-- 服务对局域网开放：`http://192.168.1.79:4120/healthz`。
+- 宿主 Python 独占 GPIO/SPI；余额服务是外部独立容器，不归本仓库部署。
+- 数据源：`BALANCE_SERVICE_URL`，默认 `http://127.0.0.1:4120/api/balance/snapshot`（`?refresh=1` 跳缓存）；余额服务是 `ai-balance-service`（`/home/dr/ai-balance-service`，容器名 `ai-balance-service`，healthz: `{"ok":true,"service":"ai-balance-service",...}`）。
+- `deploy.sh` 只 rsync `epaper/` 和装 systemd，**不会**碰 pi 上的 `/home/dr/ai-balance-service`。
 
 ## 常用操作
 
 ```sh
 # 改完代码先做预览（不用刷屏）
 rsync -a --delete epaper/ dr@192.168.1.79:/home/dr/epaper-balance/epaper/ --exclude waveshare_epd/__pycache__
-ssh dr@192.168.1.79 'cd /home/dr/epaper-balance/epaper && python3 display.py --preview /tmp/p.png'
-# 预览后把 png 取回本地放大看，或用 PIL 检查墨迹 bbox / 弱通道空白
+ssh dr@192.168.1.79 'cd /home/dr/epaper-balance/epaper && python3 display.py --preview /home/dr/p.png'
+# 预览后把 png 取回本地放大看，或用 PIL 检查墨迹 bbox / 弱通道空白；用完删除 /home/dr/p.png
 
 # 立即刷一帧（走 systemd，确保 gpio 权限和 HOME/cwd 正确）
 ssh dr@192.168.1.79 'sudo systemctl start epaper-balance.service; journalctl -u epaper-balance.service -n 5 --no-pager'
@@ -52,7 +50,7 @@ ssh dr@192.168.1.79 'sudo systemctl start epaper-balance.service; journalctl -u 
 ssh dr@192.168.1.79 'systemctl status epaper-balance.timer; systemctl start epaper-balance.timer'
 # 测试刷屏前务必 systemctl stop epaper-balance.timer，否则 10 分钟 tick 会覆盖测试图
 
-# 完整部署（含 dsh-balance 同步、容器、systemd）
+# 完整部署（只部署墨水屏 epaper/ + systemd，不碰余额服务）
 cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 ```
 
@@ -93,7 +91,7 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - 改布局后必须程序化验证：`gutter 列墨迹 == 0`、`第 88 行墨迹 == 0`、ink bbox 在画布内。
 - 该弱带在“全白相位”会逐渐消失、全刷结束仍留淡灰线 → 是弱驱动而非断线；实测连续 `Clear`×2 + `display`×2 与 mask 成纯白都不能消除它（最终帧线仍在），所以**不要**把它当可通过多刷/刷白修好的残影去反复重刷。用户接受它与文字轻微重叠（标签右移保证可读即可）。
 - `_mask_weak_channels()` 把 x24–29、x79、y88 强制写成白色（黑白+红平面都做，`EPD_MASK_WEAK=0` 可关）：不向弱驱动列要黑，避免半驱动脏像素；代价是穿过 x79 的字少 1px 列（数值列如需完全避开需缩字号/重排）。
-- 电压/寄存器排查结论：这块 8pin 模块**没有 MISO**，SPI 读寄存器（`0x81`/`0x82`/`0x00` 等）一律返回 0，不能读回当前 VCOM/默认值。UC8151D `0x82 VCOM_DC`：`-0.10V`（0x00）到 `-3.05V`（0x3F），每档 0.05V；社区结论是它主要在**寄存器 LUT 模式**下起作用，OTP 波形（本驱动 `0x00 0x0F`）下未必生效，且改了之后每次 `reset()` 就恢复——没有拍到对比确认前不要写进常态代码。
+- 电压/寄存器实验结论（2026-12-18，用户目视对比）：这块 8pin 模块**没有 MISO**，SPI 读寄存器（`0x81`/`0x82` 等）恒为 0，读不回当前 VCOM/默认值。写 `0x82=0x1E`（-1.60V）→ 红变淡、白变灰、弱线变深；`0x04`（-0.30V）观感与 -1.60V 相同、仍不如默认；不写 `0x82` 的默认帧最好。**结论：不要写 `0x82`，保持 OTP 默认**；`reset()` 也会恢复默认。
 
 排查手法（详见全局技能 `waveshare-epaper-hat` 和其 `references/panel-defect-localization.md`）：
 - 全黑帧：白带还在=死列，淡灰线=弱列；
@@ -105,12 +103,10 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - 三色全刷波形本身无法压缩（约 28.6s），且**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；三色屏用自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：每帧 `Clear` 约 69s，跳过 `Clear` 每 6 次实际刷屏清一次后约 40s/帧。`TimeoutStartSec=120` 兜底 BUSY 卡死。
 - systemd unit 必须有 `SupplementaryGroups=gpio spi`、`WorkingDirectory=/home/dr`、`Environment=HOME=/home/dr`，否则 gpiozero sysfs 导出报 `Errno 22`（手动 ssh 跑正常不代表 systemd 正常，务必用 `systemctl start` 验证）。
 - `pgrep -f display.py` 经 ssh 会匹配自身命令行 → 用 `pgrep -f '[d]isplay.py'`。
-- 凭据只在 pi 本地 `~/.config/balance-service/credentials.env`（600）+ `~/.dsh/qwen-console-cookie*`，不进仓库。
-- `/spend/gemini` 当前网关未放行 → GM 行显示 `—`。
+- 余额服务的凭据/容器/抓取逻辑都不归本仓库；本仓库不需要任何凭据。
+- `/spend/gemini` 当前网关未放行 → GM 行显示 `—`（由余额服务侧修复后自动显示）。
 - pi0wh 无 CJK 字体，界面全 ASCII。
 - 告警阈值沿用 dsh-balance：金额 <5 元 / 百分比 ≤20% 走红平面；<1 元 / 0% 红色加粗。
-- `compose.yaml` 改动（如日志限额 `json-file max-size=1m max-file=2`）需要单独 scp 到 pi 的 `/home/dr/epaper-balance/compose.yaml` 并 `docker compose up -d` 重建才生效（`rsync epaper/` 不会同步它）。
-- pi0wh 上的 qwen-quota-bridge 旁路实例在 `/home/dr/qwen-bridge-gateway/`（`qwen-bridge.service` + compose，绑 `100.66.66.79:4101`），生产仍在 x1 的 `100.66.66.249:4101`；迁机/引流见 `litellm-gateway-ops` 的 `references/provider-quota-and-budget-routing.md`。
 
 ## 修改后的验收顺序
 
