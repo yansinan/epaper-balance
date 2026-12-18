@@ -4,13 +4,13 @@
 
 **本仓库只负责墨水屏显示**（渲染 + 刷新 + systemd 定时 + 部署）。余额抓取、缓存、凭据与脱敏已经抽到独立的余额快照服务（pi0wh 上的 `ai-balance-service` 容器，`http://127.0.0.1:4120`，源码在 `/home/dr/ai-balance-service`），本仓库只消费它的 `/api/balance/snapshot`，不再包含任何 balance 逻辑、容器或凭据。
 - 快照服务地址默认 `http://127.0.0.1:4120`，可用 `BALANCE_SERVICE_URL` 覆盖；余额服务的部署和运维（DeepSeek/MiniMax/StepFun/Qwen/Gemini 抓取逻辑）见它的仓库/技能，不在本仓库。
-- `epaper/display.py` 每 10 分钟拉快照 → 与上帧指纹比对（数值/告警等级/布局/渲染版本，不含时钟）→ **没变化就跳过、不碰屏**；有变化才 PIL 渲染并全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
+- `epaper/display.py` 每 3 分钟拉快照 → 与上帧指纹比对（数值/告警等级/布局/渲染版本，不含时钟）→ **没变化就跳过、不碰屏**；有变化才 PIL 渲染并全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
 - 全刷不做逐帧 `Clear()`（省 ~28s）：每 6 次**实际刷屏**才清底一次（`EPD_CLEAR_EVERY=6`）；数值长期不变时每 24 小时强制刷一次（`EPD_FORCE_REFRESH_SECONDS=86400`），`--force` / `EPD_FORCE=1` 可随时强刷。
 
 ## 架构
 
 ```
-epaper/display.py (pi0wh host, python3 + PIL + SPI/GPIO, systemd timer 10min)
+epaper/display.py (pi0wh host, python3 + PIL + SPI/GPIO, systemd timer 3min)
    GET ${BALANCE_SERVICE_URL:-http://127.0.0.1:4120}/api/balance/snapshot
         │  只读快照 JSON（不含凭据逻辑）
         ▼
@@ -107,12 +107,12 @@ Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HA
 - `epaper/display.py` — 拉快照、无变化跳过、刷屏（`--preview out.png`、`--loop SECONDS`、`--force`）
 - `epaper/render.py` — PIL 渲染（默认竖屏 104×212；`EPD_LAYOUT=landscape` 可切 212×104）
 - `epaper/waveshare_epd/` — vendored 官方驱动
-- `systemd/epaper-balance.service` + `.timer` — 每 10 分钟 tick 一次（无变化不刷）
+- `systemd/epaper-balance.service` + `.timer` — 每 3 分钟 tick 一次（无变化不刷）
 - `scripts/deploy.sh` — 部署脚本（仅墨水屏 + systemd）
 
 ## 注意
 
-- 墨水屏建议 ≥180s 刷新间隔；默认每 10 分钟 tick 一次，但**数值没变就不刷**（打印 `unchanged, skip display`，约 3s 退出）；变化才刷，之后 `sleep()` 深睡。
+- 墨水屏建议 ≥180s 刷新间隔；默认每 3 分钟 tick 一次（无变化时只拉快照比对、不刷屏，变化后最坏 3 分钟上屏），**数值没变就不刷**（打印 `unchanged, skip display`，约 7s 退出、CPU ~3s）；变化才刷，之后 `sleep()` 深睡。
 - pi0wh 无中文字体，界面全 ASCII。
 - 三色全刷波形约 28.6s 无法压缩，**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：逐帧 Clear 约 69s；默认每 6 次实际刷屏才清底一次 → 约 40s/帧。systemd oneshot `TimeoutStartSec=120` 兜底 BUSY 卡死。
 - 环境变量：`EPD_CLEAR_EVERY`(6)、`EPD_MASK_WEAK`(1)、`EPD_FORCE_REFRESH_SECONDS`(86400)、`EPD_FORCE`(1=忽略跳过)、`EPD_LAYOUT`、`EPD_ROTATE`、`EPD_VERSION`、`BALANCE_SERVICE_URL`。跳过状态存 `~/.cache/epaper-balance/last-frame.json`，清底计数存 `frame-count`。

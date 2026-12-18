@@ -16,17 +16,17 @@ metadata:
 
 pi0wh 也在 tailnet 上（`100.66.66.79` / `pi0wh.tail2e6efb.ts.net`，Tailscale 1.106.6，按 pi0w 的官方 raspbian trixie 源安装）。
 
-功能：pi0wh（Raspberry Pi Zero，192.168.1.79）上每 10 分钟读取 LiteLLM 各家账号余额，画到 Waveshare 2.13" 三色墨水屏（UC8151 212×104 老版 B HAT，`epd2in13b_V3` 驱动，黑+红双平面）。
+功能：pi0wh（Raspberry Pi Zero，192.168.1.79）上每 3 分钟检查 LiteLLM 各家账号余额快照（无变化不刷屏），画到 Waveshare 2.13" 三色墨水屏（UC8151 212×104 老版 B HAT，`epd2in13b_V3` 驱动，黑+红双平面）。
 
 ## 架构（记住这个分工）
 
 ```
 epaper-balance（此仓库，独立，只做墨水屏）
-├─ epaper/display.py               拉快照 → render → 刷屏（systemd timer 每 10min）
+├─ epaper/display.py               拉快照 → render → 刷屏（systemd timer 每 3min）
 ├─ epaper/render.py                PIL 渲染（默认竖屏 104×212，EPD_LAYOUT=landscape 可切横屏）
 ├─ epaper/waveshare_epd/           vendored 官方驱动
 ├─ systemd/epaper-balance.service  oneshot，带 SupplementaryGroups=gpio spi
-├─ systemd/epaper-balance.timer    每 10 分钟 tick（无变化跳过）
+├─ systemd/epaper-balance.timer    每 3 分钟 tick（无变化跳过）
 ├─ scripts/deploy.sh               rsync epaper/ + 安装 systemd（不碰余额服务）
 └─ skills/epaper-balance/          本技能
 ```
@@ -48,7 +48,7 @@ ssh dr@192.168.1.79 'sudo systemctl start epaper-balance.service; journalctl -u 
 
 # 定时器
 ssh dr@192.168.1.79 'systemctl status epaper-balance.timer; systemctl start epaper-balance.timer'
-# 测试刷屏前务必 systemctl stop epaper-balance.timer，否则 10 分钟 tick 会覆盖测试图
+# 测试刷屏前务必 systemctl stop epaper-balance.timer，否则 3 分钟 tick 会覆盖测试图
 
 # 完整部署（只部署墨水屏 epaper/ + systemd，不碰余额服务）
 cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
@@ -103,7 +103,10 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - 三色全刷波形本身无法压缩（约 28.6s），且**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；三色屏用自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：每帧 `Clear` 约 69s，跳过 `Clear` 每 6 次实际刷屏清一次后约 40s/帧。`TimeoutStartSec=120` 兜底 BUSY 卡死。
 - systemd unit 必须有 `SupplementaryGroups=gpio spi`、`WorkingDirectory=/home/dr`、`Environment=HOME=/home/dr`，否则 gpiozero sysfs 导出报 `Errno 22`（手动 ssh 跑正常不代表 systemd 正常，务必用 `systemctl start` 验证）。
 - `pgrep -f display.py` 经 ssh 会匹配自身命令行 → 用 `pgrep -f '[d]isplay.py'`。
-- 余额服务的凭据/容器/抓取逻辑都不归本仓库；本仓库不需要任何凭据。
+- 余额服务的凭据/容器/抓取逻辑都不归本仓库（独立 `ai-balance-service`）；本仓库不需要任何凭据，不要重新加回 compose / credentials / host-shim。
+- 部署脚本只 rsync 本仓库负责的 `epaper/` 并安装 systemd 单元，**不要**对 pi 的 `/home/dr/epaper-balance/` 做整目录 `rsync --delete`——那会删掉仓库外文件，也别碰 `/home/dr/ai-balance-service`。
+- 本仓库的优化优先级是**缩短刷新耗时 / 减少无谓闪烁**（无变化跳过 + 每 6 次实际刷屏才清底，已上线），不是增加显示花样；任何改动后按“修改后的验收顺序”走预览 + systemd 实测。
+- 余额头像服务：pi0wh 是主（`/home/dr/ai-balance-service`，容器 `ai-balance-service`，`node:20-alpine`），x1tablet 是 nginx `ai_balance_pool` 的 backup（`~/workspace/ai-balance-service`）；x1 的 `.env` 开着 `BALANCE_ACCESS_LOG=1` 用于计数，详见 `litellm-gateway-ops` 的 `references/provider-quota-and-budget-routing.md`。
 - `/spend/gemini` 当前网关未放行 → GM 行显示 `—`（由余额服务侧修复后自动显示）。
 - pi0wh 无 CJK 字体，界面全 ASCII。
 - 告警阈值沿用 dsh-balance：金额 <5 元 / 百分比 ≤20% 走红平面；<1 元 / 0% 红色加粗。

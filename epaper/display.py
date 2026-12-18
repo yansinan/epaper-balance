@@ -42,7 +42,8 @@ DEFAULT_VERSION = os.environ.get("EPD_VERSION", "B_V3")
 ROTATE = os.environ.get("EPD_ROTATE", "0" if LAYOUT == "portrait" else "180")
 # A full 3-colour refresh costs ~28 s of BUSY wait, so Clear() on every frame
 # doubles the update time (~62 s → ~34 s without it). Clear every N frames
-# instead (default N=6 → once an hour at the 10-minute timer period).
+# instead (default N=6 → one Clear per six actual refreshes; skipped ticks do
+# not count).
 CLEAR_EVERY = max(1, int(os.environ.get("EPD_CLEAR_EVERY", "6") or "6"))
 FETCH_TIMEOUT = 60
 COUNTER_FILE = Path(os.path.expanduser("~/.cache/epaper-balance/frame-count"))

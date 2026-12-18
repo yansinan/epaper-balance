@@ -1,9 +1,9 @@
 [Unit]
-Description=Refresh the 2.13" e-Paper with provider balances every 10 minutes
+Description=Refresh the 2.13" e-Paper with provider balances every 3 minutes
 
 [Timer]
 OnBootSec=45s
-OnUnitActiveSec=10min
+OnUnitActiveSec=3min
 AccuracySec=15s
 Persistent=true
 

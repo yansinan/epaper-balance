@@ -21,7 +21,7 @@ echo "== install epaper systemd units"
 for unit in epaper-balance.service epaper-balance.timer; do
   scp -q "${REPO_DIR}/systemd/${unit}" "${TARGET}:/tmp/${unit}"
 done
-ssh "${TARGET}" 'sudo install -m 644 /tmp/epaper-balance.service /tmp/epaper-balance.timer /etc/systemd/system/ && rm -f /tmp/epaper-balance.service /tmp/epaper-balance.timer && sudo systemctl daemon-reload && sudo systemctl enable --now epaper-balance.timer'
+ssh "${TARGET}" 'sudo install -m 644 /tmp/epaper-balance.service /tmp/epaper-balance.timer /etc/systemd/system/ && rm -f /tmp/epaper-balance.service /tmp/epaper-balance.timer && sudo systemctl daemon-reload && sudo systemctl enable epaper-balance.timer && sudo systemctl restart epaper-balance.timer'
 
 echo "== done. Verify on target:"
 echo "  curl -s http://127.0.0.1:4120/healthz"
