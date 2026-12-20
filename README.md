@@ -3,7 +3,8 @@
 在 Waveshare 2.13inch e-Paper HAT（实测为 UC8151 系列 212×104 三色板，跑 `epd2in13b_V3` 驱动；黑平面画正文，红平面画告警值）上显示各家模型账号余额/额度。
 
 **本仓库只负责墨水屏显示**（渲染 + 刷新 + systemd 定时 + 部署）。余额抓取、缓存、凭据与脱敏已经抽到独立的余额快照服务（pi0wh 上的 `ai-balance-service` 容器，`http://127.0.0.1:4120`，源码在 `/home/dr/ai-balance-service`），本仓库只消费它的 `/api/balance/snapshot`，不再包含任何 balance 逻辑、容器或凭据。
-- 快照服务地址默认 `http://127.0.0.1:4120`，可用 `BALANCE_SERVICE_URL` 覆盖；余额/指标服务的部署和运维（DeepSeek/MiniMax/StepFun/Qwen/Gemini 抓取逻辑 + serverhome Headroom 节省比例）见它的仓库/技能，不在本仓库。
+- 快照服务地址默认 `http://127.0.0.1:4120`，可用 `BALANCE_SERVICE_URL` 覆盖；余额服务的部署和运维（DeepSeek/MiniMax/StepFun/Qwen/Gemini 抓取逻辑）见它的仓库/技能，不在本仓库。
+- 第 6 行 `HR` 是**显示侧指标**：由 `display.py` 自己拉 serverhome Headroom 的 `/headroom/stats`（`HEADROOM_STATS_URL`，默认 `https://litellm.tail2e6efb.ts.net/headroom/stats`，超时 `HEADROOM_TIMEOUT` 默认 20s），取 `tokens.new_input_savings_percent` 注入 `snapshot["headroom"]` 供渲染；失败只让 HR 显示 `—`，不影响余额行。`ai-balance-service` 不包含 Headroom。
 - `epaper/display.py` 每 3 分钟拉快照 → 与上帧指纹比对（数值/告警等级/布局/渲染版本，不含时钟）→ **没变化就跳过、不碰屏**；有变化才 PIL 渲染并全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
 - 全刷不做逐帧 `Clear()`（省 ~28s）：每 6 次**实际刷屏**才清底一次（`EPD_CLEAR_EVERY=6`）；数值长期不变时每 24 小时强制刷一次（`EPD_FORCE_REFRESH_SECONDS=86400`），`--force` / `EPD_FORCE=1` 可随时强刷。
 
@@ -29,7 +30,7 @@ MM   5h 14%
 SF   1.2%
 QW   95% MG
 GM   —
-HR   7.0%
+HR   25%
           01:07
 ```
 
@@ -42,7 +43,7 @@ HR   7.0%
 - SF = StepFun 订阅 Credits 剩余
 - QW = Qwen Token Plan 剩余（MG = Mintgreen 备用账号）
 - GM = Gemini 月度预算剩余（网关未挂 `/spend/gemini` 时显示 —）
-- HR = serverhome Headroom 新输入压缩率（屏上取 `newInputSavingsPercent` = `tokens.new_input_savings_percent`；`savingsPercent` 是总转发输入口径，仅 API 里保留）
+- HR = serverhome Headroom 新输入压缩率（`display.py` 直接拉 `/headroom/stats` 取 `tokens.new_input_savings_percent`；总转发输入口径的 `savingsPercent` 不看、也不显示）
 
 ## 硬件与接线
 
@@ -118,7 +119,7 @@ Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HA
 - 开机/重启注意：pi0wh 无 RTC，开机早期时钟是 fake-hwclock 旧值；定时器用 `OnCalendar=*:0/3` + `OnBootSec=90s`（不用 `OnUnitActiveSec`，避免时钟跳变后 `NextElapse=infinity` 卡死），`service` 的 `ExecStartPre` 会等快照容器 `/healthz` 最多 90s，避免把启动中容器的全 `—` 快照刷上屏；`last-frame.json` 带 `boot_id`，重启后必刷一帧。pi0wh 的 journald 已设持久化（`/etc/systemd/journald.conf.d/99-persistent.conf`，30M 上限）以便排查。
 - pi0wh 无中文字体，界面全 ASCII。
 - 三色全刷波形约 28.6s 无法压缩，**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：逐帧 Clear 约 69s；默认每 6 次实际刷屏才清底一次 → 约 40s/帧。systemd oneshot `TimeoutStartSec=240` 兜底 BUSY 卡死（含最多 90s 等快照服务就绪）。
-- 环境变量：`EPD_CLEAR_EVERY`(6)、`EPD_MASK_WEAK`(1)、`EPD_FORCE_REFRESH_SECONDS`(86400)、`EPD_FORCE`(1=忽略跳过)、`EPD_LAYOUT`、`EPD_ROTATE`、`EPD_VERSION`、`BALANCE_SERVICE_URL`。跳过状态存 `~/.cache/epaper-balance/last-frame.json`，清底计数存 `frame-count`。
+- 环境变量：`EPD_CLEAR_EVERY`(6)、`EPD_MASK_WEAK`(1)、`EPD_FORCE_REFRESH_SECONDS`(86400)、`EPD_FORCE`(1=忽略跳过)、`EPD_LAYOUT`、`EPD_ROTATE`、`EPD_VERSION`、`BALANCE_SERVICE_URL`、`HEADROOM_STATS_URL`、`HEADROOM_TIMEOUT`(20)。跳过状态存 `~/.cache/epaper-balance/last-frame.json`，清底计数存 `frame-count`。
 - 横屏布局时屏幕在壳里是倒装的：`EPD_ROTATE=180`（横屏默认）在刷屏前翻转两个平面；竖屏默认 0；`EPD_ROTATE` 支持 0/90/180/270。竖屏需把设备立起来放（实测照片确认正立）。
 - 告警色用面板红平面：沿用 dsh-balance 阈值（DeepSeek/Gemini <5 元、百分比 ≤20% 显示红色；<1 元 / 0% 红色加粗）。
 - `/spend/gemini` 经 nginx 403（余额服务侧需放行），修好后 GM 行自动出现金额。

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Fetch the provider balance snapshot and show it on the 2.13" e-Paper HAT.
 
-Data source: external balance snapshot service (ai-balance-service on this
-machine, http://127.0.0.1:4120/api/balance/snapshot), configured through
-BALANCE_SERVICE_URL. This repo only owns the e-ink display.
+Data source for balances: external snapshot service (ai-balance-service on
+this machine, http://127.0.0.1:4120/api/balance/snapshot), configured through
+BALANCE_SERVICE_URL. The HR row (serverhome Headroom new-input compression
+ratio) is fetched directly by this script from HEADROOM_STATS_URL; this repo
+owns the e-ink display and display-only metrics.
 
 Run once (designed for a systemd timer):
     python3 display.py --once
@@ -36,6 +38,10 @@ if str(HERE) not in sys.path:
 from render import LAYOUT, render_planes, render_error_plane, to_preview  # noqa: E402
 
 SERVICE_URL = os.environ.get("BALANCE_SERVICE_URL", "http://127.0.0.1:4120")
+HEADROOM_STATS_URL = os.environ.get(
+    "HEADROOM_STATS_URL", "https://litellm.tail2e6efb.ts.net/headroom/stats"
+)
+HEADROOM_TIMEOUT = int(os.environ.get("HEADROOM_TIMEOUT", "20"))
 DEFAULT_VERSION = os.environ.get("EPD_VERSION", "B_V3")
 # Landscape canvas is rotated 180 (board sits upside-down in its case);
 # portrait canvas maps 1:1 to the native panel axes when the board stands upright.
@@ -73,6 +79,26 @@ def fetch_snapshot(base_url: str, timeout: int = FETCH_TIMEOUT) -> dict:
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
+
+
+def fetch_headroom(url: str = HEADROOM_STATS_URL, timeout: int = HEADROOM_TIMEOUT) -> dict:
+    """Fetch Headroom's /stats directly and keep only the displayed metric.
+
+    This is a display-side metric (not a balance), so the e-paper repo owns it;
+    ai-balance-service does not know about Headroom. Failure only makes the HR
+    row show "—", never blocks the balance frame.
+    """
+    try:
+        request = urllib.request.Request(url, headers={"accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.load(response)
+        value = (body.get("tokens") or {}).get("new_input_savings_percent")
+        if not isinstance(value, (int, float)):
+            raise ValueError("tokens.new_input_savings_percent missing")
+        return {"status": "ok", "newInputSavingsPercent": float(value)}
+    except Exception as error:  # noqa: BLE001 - HR row degrades to "—"
+        print(f"HEADROOM_WARN {type(error).__name__}: {error}", flush=True)
+        return {"status": "failed", "reason": f"{type(error).__name__}: {error}"}
 
 
 _TRANSPOSE = {
@@ -188,6 +214,7 @@ def main() -> int:
         snapshot: dict | None = None
         try:
             snapshot = fetch_snapshot(SERVICE_URL)
+            snapshot["headroom"] = fetch_headroom()
             black_plane, red_plane = render_planes(snapshot)
         except Exception as error:  # noqa: BLE001 - error frame beats a crash loop
             error_message = f"{type(error).__name__}: {error}"

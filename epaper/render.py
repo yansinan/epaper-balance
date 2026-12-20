@@ -69,7 +69,7 @@ P_MM_VALUE_SIZE = 13
 P_ROW_TOPS = [23, 49, 93, 118, 143, 168]  # DS, MM | row 88 in gap | SF, QW, GM, HR
 # Bump whenever the visual style changes (fonts, positions, masks) so the
 # skip-if-unchanged logic in display.py knows the on-panel frame is stale.
-RENDER_REVISION = "portrait-6"
+RENDER_REVISION = "portrait-7"
 
 NORMAL, WARN, DANGER = 0, 1, 2
 # Same thresholds as dsh-balance's client.js (MONEY_WARN/DANGER, PERCENT_WARN).
