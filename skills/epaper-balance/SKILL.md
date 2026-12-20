@@ -73,6 +73,7 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - 与 `~/.cache/epaper-balance/last-frame.json` 相同且距上次实际刷新 < `EPD_FORCE_REFRESH_SECONDS` → 直接打印 `unchanged, skip display` 退出（实测 ~3.5s，不碰屏）；有变化才刷（~40s，跳过 Clear）。
 - **改了任何视觉样式（字号/坐标/mask）必须把 `render.py` 的 `RENDER_REVISION` 加一**，否则指纹不变会永远跳过、屏幕停留在旧样式；`--force` 可临时强刷。
 - 首帧或 state 文件缺失会正常刷新；`last-frame.json` 只在刷屏成功后写入。
+- **排查“屏幕很久没更新/数值变了却没刷”**：先 `journalctl -u epaper-balance.service` 看是否 `unchanged, skip display`，再把 `last-frame.json` 里的 rows 和 `curl http://127.0.0.1:4120/api/balance/snapshot` 比——rows 完全一致就是正确跳过（显示用四舍五入后的字符串，如 72.4%→72%，亚精度变化本来不改变画面）。最坏延迟 = 检测到变化后的下一次 tick；timer 现为 3 分钟（此前 10 分钟 + 跳过会让屏幕距上次刷新最长达 ~20 分钟，用户因此要求改 3 分钟）。
 
 ## 面板物理缺陷与布局约束（不要“修好”它，绕开它）
 
@@ -86,7 +87,7 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - `GUTTER_X=(24,30)`：x=24..29 必须保持空白（标签列 x≤23，数值从 x=31 起）。
 - 左侧标签列：`P_LABEL_SIZE=11` 粗体、`P_LABEL_X=2`（墨迹 x3–22）；12px 的 `MM` 宽 24px 会占满 x0–23 并紧贴屏幕边缘被看漏，11px+右移 2px 才有左边距且仍不碰弱带。
 - 标题：10px 粗体、anchor `ma` 画在 `(WIDTH//2, P_TITLE_Y)`（宽 44px → x30–74，左右各留 30px 真正居中，且不碰弱带）；分割线整宽 `(2,18)-(101,18)`，弱带自然断 6px。不要从 x=30 起画线（看起来像标题从中间起头）。
-- `WEAK_ROW_Y=88`：落在 MM 与 SF 之间的空隙（`P_ROW_TOPS=[28,55,95,127,159]`）。
+- `WEAK_ROW_Y=88`：落在 MM 与 SF 之间的空隙（`P_ROW_TOPS=[23,49,93,118,143,168]`，6 行：DS/MM/SF/QW/GM/HR，时钟 y=195）。
 - 数值列宽 72px：16px 字 `93% MG` 占 67px 放得下；MM 两行用 13px。
 - 改布局后必须程序化验证：`gutter 列墨迹 == 0`、`第 88 行墨迹 == 0`、ink bbox 在画布内。
 - 该弱带在“全白相位”会逐渐消失、全刷结束仍留淡灰线 → 是弱驱动而非断线；实测连续 `Clear`×2 + `display`×2 与 mask 成纯白都不能消除它（最终帧线仍在），所以**不要**把它当可通过多刷/刷白修好的残影去反复重刷。用户接受它与文字轻微重叠（标签右移保证可读即可）。
@@ -100,13 +101,20 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 
 ## 已知运维注意点
 
-- 三色全刷波形本身无法压缩（约 28.6s），且**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；三色屏用自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：每帧 `Clear` 约 69s，跳过 `Clear` 每 6 次实际刷屏清一次后约 40s/帧。`TimeoutStartSec=120` 兜底 BUSY 卡死。
+- 三色全刷波形本身无法压缩（约 28.6s），且**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；三色屏用自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：每帧 `Clear` 约 69s，跳过 `Clear` 每 6 次实际刷屏清一次后约 40s/帧。`TimeoutStartSec=240` 兜底 BUSY 卡死。
+- **开机时序坑（2026-12-20 实锤）**：pi0wh 无 RTC，开机先用 fake-hwclock 旧时间、NTP 到位才拨正；Docker 里的快照容器开机要 1 分钟以上才就绪。若定时器在开机 45s 就触发，`display.py` 会取到全 provider failed 的快照（返回 200 但全是 `—`）并把它当成正常帧刷屏；随后时钟跳变还可能让 `OnUnitActiveSec` 定时器卡在 `NextElapse=infinity`（永不再触发）。现修法：
+  - `epaper-balance.service` 增加 `ExecStartPre` 循环等 `http://127.0.0.1:4120/healthz`（最多 90s，超时也继续）；
+  - 定时器改用 `OnCalendar=*:0/3`（外加 `OnBootSec=90s`），不再用 `OnUnitActiveSec`/`Persistent`；
+  - `last-frame.json` 记录 `boot_id`，`_is_unchanged()` 在 boot_id 变化时强制返回 False → **每次重启后必刷一帧**（防屏在断电/半刷后留白却被旧指纹跳过）。
 - systemd unit 必须有 `SupplementaryGroups=gpio spi`、`WorkingDirectory=/home/dr`、`Environment=HOME=/home/dr`，否则 gpiozero sysfs 导出报 `Errno 22`（手动 ssh 跑正常不代表 systemd 正常，务必用 `systemctl start` 验证）。
 - `pgrep -f display.py` 经 ssh 会匹配自身命令行 → 用 `pgrep -f '[d]isplay.py'`。
 - 余额服务的凭据/容器/抓取逻辑都不归本仓库（独立 `ai-balance-service`）；本仓库不需要任何凭据，不要重新加回 compose / credentials / host-shim。
 - 部署脚本只 rsync 本仓库负责的 `epaper/` 并安装 systemd 单元，**不要**对 pi 的 `/home/dr/epaper-balance/` 做整目录 `rsync --delete`——那会删掉仓库外文件，也别碰 `/home/dr/ai-balance-service`。
 - 本仓库的优化优先级是**缩短刷新耗时 / 减少无谓闪烁**（无变化跳过 + 每 6 次实际刷屏才清底，已上线），不是增加显示花样；任何改动后按“修改后的验收顺序”走预览 + systemd 实测。
-- 余额头像服务：pi0wh 是主（`/home/dr/ai-balance-service`，容器 `ai-balance-service`，`node:20-alpine`），x1tablet 是 nginx `ai_balance_pool` 的 backup（`~/workspace/ai-balance-service`）；x1 的 `.env` 开着 `BALANCE_ACCESS_LOG=1` 用于计数，详见 `litellm-gateway-ops` 的 `references/provider-quota-and-budget-routing.md`。
+- 改 timer 周期（如 10min→3min）后必须 `sudo systemctl daemon-reload && sudo systemctl restart epaper-balance.timer`；`enable --now` 对已 active 的 timer 不重排周期（脚本 `deploy.sh` 已改为 restart）。改完必须核对 **`systemctl list-timers epaper-balance.timer` 的 NEXT 不是 `-`**，以及 `systemctl show epaper-balance.timer -p NextElapseUSecMonotonic` 不是 `infinity`——timer 可能 `ActiveState=active` 却再也不触发（旧 `OnUnitActiveSec` 遇时钟跳变的坑）；timer 刚 restart 时若 OnBootSec 已过期会立刻触发一次、服务跑完后再接上 `OnCalendar=*:0/3`，所以 NEXT 要在服务结束后再看。
+- **Raspberry Pi 持久化 journal 的坑**：Raspberry Pi OS 自带 `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` 把 `Storage=volatile`，所以掉电/重启后上一轮日志全丢。要留证据：写 `/etc/systemd/journald.conf.d/99-persistent.conf`（`[Journal]` + `Storage=persistent` + `SystemMaxUse=30M`），`mkdir -p /var/log/journal/$(cat /etc/machine-id)`、`systemd-tmpfiles --create --prefix /var/log/journal`、`systemctl restart systemd-journald`，然后 **`journalctl --flush`**（否则仍只写 `/run/log/journal`，`journalctl --header` 的 File path 还是 /run），确认 File path 变成 `/var/log/journal/...`。
+- **屏幕空白/没数值先确认 pi0wh 在线**：`ping`/`ssh 192.168.1.79` 失败、tailscale `status --json` 的 `LastSeen` 停在一段时间前 → 是整机/网络离线，不是显示代码问题，别改 display.py。三色屏双稳态：正常停机/断电会保留最后一帧；若呈空白，多为在 `Clear()` 之后、`display()` 之前掉电或卡死。恢复供电后先查 `journalctl -b -1 -u epaper-balance.service` 与 `dmesg`（undervoltage、mmc/SD I/O、RTL8188 无线、OOM）再下结论。
+- 余额服务（不是“余额头像”）：pi0wh 是主（`/home/dr/ai-balance-service`，容器 `ai-balance-service`，`node:20-alpine`），x1tablet 是 nginx `ai_balance_pool` 的 backup（`~/workspace/ai-balance-service`，注意其 git 工作分支是 `feat/ai-balance-service`，不是 `main`）；x1 的 `.env` 开着 `BALANCE_ACCESS_LOG=1` 用于计数，详见 `litellm-gateway-ops` 的 `references/provider-quota-and-budget-routing.md`。
 - `/spend/gemini` 当前网关未放行 → GM 行显示 `—`（由余额服务侧修复后自动显示）。
 - pi0wh 无 CJK 字体，界面全 ASCII。
 - 告警阈值沿用 dsh-balance：金额 <5 元 / 百分比 ≤20% 走红平面；<1 元 / 0% 红色加粗。

@@ -3,7 +3,7 @@
 在 Waveshare 2.13inch e-Paper HAT（实测为 UC8151 系列 212×104 三色板，跑 `epd2in13b_V3` 驱动；黑平面画正文，红平面画告警值）上显示各家模型账号余额/额度。
 
 **本仓库只负责墨水屏显示**（渲染 + 刷新 + systemd 定时 + 部署）。余额抓取、缓存、凭据与脱敏已经抽到独立的余额快照服务（pi0wh 上的 `ai-balance-service` 容器，`http://127.0.0.1:4120`，源码在 `/home/dr/ai-balance-service`），本仓库只消费它的 `/api/balance/snapshot`，不再包含任何 balance 逻辑、容器或凭据。
-- 快照服务地址默认 `http://127.0.0.1:4120`，可用 `BALANCE_SERVICE_URL` 覆盖；余额服务的部署和运维（DeepSeek/MiniMax/StepFun/Qwen/Gemini 抓取逻辑）见它的仓库/技能，不在本仓库。
+- 快照服务地址默认 `http://127.0.0.1:4120`，可用 `BALANCE_SERVICE_URL` 覆盖；余额/指标服务的部署和运维（DeepSeek/MiniMax/StepFun/Qwen/Gemini 抓取逻辑 + serverhome Headroom 节省比例）见它的仓库/技能，不在本仓库。
 - `epaper/display.py` 每 3 分钟拉快照 → 与上帧指纹比对（数值/告警等级/布局/渲染版本，不含时钟）→ **没变化就跳过、不碰屏**；有变化才 PIL 渲染并全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
 - 全刷不做逐帧 `Clear()`（省 ~28s）：每 6 次**实际刷屏**才清底一次（`EPD_CLEAR_EVERY=6`）；数值长期不变时每 24 小时强制刷一次（`EPD_FORCE_REFRESH_SECONDS=86400`），`--force` / `EPD_FORCE=1` 可随时强刷。
 
@@ -29,18 +29,20 @@ MM   5h 14%
 SF   1.2%
 QW   95% MG
 GM   —
+HR   7.0%
           01:07
 ```
 
 竖屏排版是为了绕开这块旧面板的物理缺陷（见下节“面板弱通道”）：x=24..29 的弱带正好落在标签列(x2..23)与数值列(31..102)之间的空白竖缝里，y=88 的弱行落在 MM 与 SF 两块之间的空隙。`EPD_LAYOUT=landscape` 可切回旧版 212×104 横屏（默认 `EPD_ROTATE=180` 只对横屏生效，竖屏默认 0）。
 
-排版参数：标题 `LiteLLM` 10px 粗体、按 104px 全宽居中（anchor `ma` 于 x=52，实际墨迹 x30..74，左右各留 30px，不碰弱带）；分割线整宽 x2..101（弱带自然断 6px）；标签 DS/MM/SF/QW/GM 为 11px 粗体、x=2（墨迹 x3..22，左边留 3px 不被屏幕边缘裁字）；数值 16px（MM 两行 13px）。修改任何视觉样式后要把 `render.py` 的 `RENDER_REVISION` 加一，否则“无变化跳过”会认为画面未变。
+排版参数：标题 `LiteLLM` 10px 粗体、按 104px 全宽居中（anchor `ma` 于 x=52，实际墨迹 x30..74，左右各留 30px，不碰弱带）；分割线整宽 x2..101（弱带自然断 6px）；标签 DS/MM/SF/QW/GM/HR 为 11px 粗体、x=2（墨迹 x3..22，左边留 3px 不被屏幕边缘裁字）；数值 16px（MM 两行 13px）。6 行位置 `P_ROW_TOPS=[23,49,93,118,143,168]`，时钟 y=195。修改任何视觉样式后要把 `render.py` 的 `RENDER_REVISION` 加一，否则“无变化跳过”会认为画面未变。
 
 - DS = DeepSeek 账户余额（CNY）
 - MM = MiniMax Token Plan 5 小时 / 周窗口剩余
 - SF = StepFun 订阅 Credits 剩余
 - QW = Qwen Token Plan 剩余（MG = Mintgreen 备用账号）
 - GM = Gemini 月度预算剩余（网关未挂 `/spend/gemini` 时显示 —）
+- HR = serverhome Headroom 节省 token 比例（`savingsPercent` = `tokens.savings_percent`，总转发输入口径；`newInputSavingsPercent` 也在快照里但屏上不显示）
 
 ## 硬件与接线
 
@@ -79,7 +81,7 @@ Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HA
 
 因此布局约束（`render.py` 顶部常量）：
 - 竖屏：`GUTTER_X=(24,30)` 保持空白；所有文字 x 范围避开 24..29（标签 ≤23，数值 ≥31，标题居中落在 30..74）。
-- 竖屏：`WEAK_ROW_Y=88` 落在 MM 与 SF 两个 block 之间的空隙（`P_ROW_TOPS=[28,55,95,127,159]`）。
+- 竖屏：`WEAK_ROW_Y=88` 落在 MM 与 SF 两个 block 之间的空隙（`P_ROW_TOPS=[23,49,93,118,143,168]`）。
 - `_mask_weak_channels()` 默认把 x24–29、x79、y88 在黑白/红两个平面**强制写白**（`EPD_MASK_WEAK=0` 可关），不向弱驱动列要黑；穿过 x79 的字会少 1px 列。
 - 该弱带在全白相位会逐渐消失、全刷结束仍留淡灰线：实测 `Clear`×2 + `display`×2、以及 mask 成纯白都不能消除，所以不必反复重刷；竖屏里它与文字重叠可接受。
 - 8pin 模块没有 MISO，SPI 读寄存器（`0x81`/`0x82` 等）恒为 0。VCOM 实验结论（2026-12-18）：写 `0x82=0x1E`（-1.60V）后红变淡、白变灰、弱线变深，`0x04`（-0.30V）观感与 -1.60V 相同、仍不如默认；不写 `0x82` 的 OTP 默认值最好。**不要写 `0x82`，保持默认**；每次 `reset()` 也会恢复默认。
@@ -113,8 +115,9 @@ Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HA
 ## 注意
 
 - 墨水屏建议 ≥180s 刷新间隔；默认每 3 分钟 tick 一次（无变化时只拉快照比对、不刷屏，变化后最坏 3 分钟上屏），**数值没变就不刷**（打印 `unchanged, skip display`，约 7s 退出、CPU ~3s）；变化才刷，之后 `sleep()` 深睡。
+- 开机/重启注意：pi0wh 无 RTC，开机早期时钟是 fake-hwclock 旧值；定时器用 `OnCalendar=*:0/3` + `OnBootSec=90s`（不用 `OnUnitActiveSec`，避免时钟跳变后 `NextElapse=infinity` 卡死），`service` 的 `ExecStartPre` 会等快照容器 `/healthz` 最多 90s，避免把启动中容器的全 `—` 快照刷上屏；`last-frame.json` 带 `boot_id`，重启后必刷一帧。pi0wh 的 journald 已设持久化（`/etc/systemd/journald.conf.d/99-persistent.conf`，30M 上限）以便排查。
 - pi0wh 无中文字体，界面全 ASCII。
-- 三色全刷波形约 28.6s 无法压缩，**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：逐帧 Clear 约 69s；默认每 6 次实际刷屏才清底一次 → 约 40s/帧。systemd oneshot `TimeoutStartSec=120` 兜底 BUSY 卡死。
+- 三色全刷波形约 28.6s 无法压缩，**不支持局部刷新**（官方 `epd2in13b_V3` 只有全刷；Waveshare wiki 局部刷新只支持部分黑白屏；自定义 LUT 有永久损伤风险，不要试）。实测 `init` 0.5s + `Clear` 28.3s + `display` 28.6s + `sleep` 4.1s：逐帧 Clear 约 69s；默认每 6 次实际刷屏才清底一次 → 约 40s/帧。systemd oneshot `TimeoutStartSec=240` 兜底 BUSY 卡死（含最多 90s 等快照服务就绪）。
 - 环境变量：`EPD_CLEAR_EVERY`(6)、`EPD_MASK_WEAK`(1)、`EPD_FORCE_REFRESH_SECONDS`(86400)、`EPD_FORCE`(1=忽略跳过)、`EPD_LAYOUT`、`EPD_ROTATE`、`EPD_VERSION`、`BALANCE_SERVICE_URL`。跳过状态存 `~/.cache/epaper-balance/last-frame.json`，清底计数存 `frame-count`。
 - 横屏布局时屏幕在壳里是倒装的：`EPD_ROTATE=180`（横屏默认）在刷屏前翻转两个平面；竖屏默认 0；`EPD_ROTATE` 支持 0/90/180/270。竖屏需把设备立起来放（实测照片确认正立）。
 - 告警色用面板红平面：沿用 dsh-balance 阈值（DeepSeek/Gemini <5 元、百分比 ≤20% 显示红色；<1 元 / 0% 红色加粗）。

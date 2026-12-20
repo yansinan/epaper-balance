@@ -48,7 +48,7 @@ SYMBOLS = {"CNY": "¥", "USD": "$"}
 # landscape metrics
 TITLE_FONT_SIZE = 11
 ROW_FONT_SIZE = 13
-ROW_STEP = 17
+ROW_STEP = 14
 ROW_TOP = 16
 LABEL_X = 3
 VALUE_X = 32
@@ -61,15 +61,15 @@ P_VALUE_X = 31     # values start right of the gutter (x 24..29 empty)
 P_TITLE_X = 30     # title lives in the right column; avoids the gutter too
 P_TITLE_Y = 2
 P_RULE_Y = 18
-P_CLOCK_Y = 193
+P_CLOCK_Y = 195
 P_TITLE_SIZE = 10
 P_LABEL_SIZE = 11
 P_VALUE_SIZE = 16
 P_MM_VALUE_SIZE = 13
-P_ROW_TOPS = [28, 55, 95, 127, 159]  # DS, MM | row 88 in gap | SF, QW, GM
+P_ROW_TOPS = [23, 49, 93, 118, 143, 168]  # DS, MM | row 88 in gap | SF, QW, GM, HR
 # Bump whenever the visual style changes (fonts, positions, masks) so the
 # skip-if-unchanged logic in display.py knows the on-panel frame is stale.
-RENDER_REVISION = "portrait-4"
+RENDER_REVISION = "portrait-5"
 
 NORMAL, WARN, DANGER = 0, 1, 2
 # Same thresholds as dsh-balance's client.js (MONEY_WARN/DANGER, PERCENT_WARN).
@@ -186,6 +186,16 @@ def rows_from_snapshot(snapshot: dict) -> list[tuple[str, str, int]]:
         gm_text = "—"
         gm_level = DANGER if gm.get("status") == "failed" else NORMAL
     rows.append(("GM", gm_text, gm_level))
+
+    # Headroom token savings on serverhome (overall forwarded-input ratio).
+    hr = snapshot.get("headroom") or {}
+    if hr.get("status") == "ok" and isinstance(hr.get("savingsPercent"), (int, float)):
+        hr_text = _pct(hr.get("savingsPercent"))
+        hr_level = NORMAL
+    else:
+        hr_text = "—"
+        hr_level = DANGER if hr.get("status") == "failed" else NORMAL
+    rows.append(("HR", hr_text, hr_level))
 
     return rows
 

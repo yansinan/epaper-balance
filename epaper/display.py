@@ -138,6 +138,14 @@ def _frame_key(snapshot: dict | None, error: str | None) -> str:
     return json.dumps({"rows": rows, "layout": LAYOUT, "rev": RENDER_REVISION}, ensure_ascii=False)
 
 
+def _boot_id() -> str:
+    """Current boot ID; a reboot means the panel state is not trustworthy."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
 def _is_unchanged(key: str) -> bool:
     """True if the panel already shows this exact frame and it is fresh enough."""
     if FORCE_REFRESH_SECONDS <= 0 or os.environ.get("EPD_FORCE") == "1":
@@ -148,6 +156,11 @@ def _is_unchanged(key: str) -> bool:
         return False
     if state.get("key") != key:
         return False
+    # After a reboot the e-paper may have been cleared/partially written (e.g.
+    # power lost mid-refresh) or the snapshot service may have been down at
+    # boot; never trust the persisted key across boots.
+    if state.get("boot") != _boot_id():
+        return False
     age = time.time() - float(state.get("ts", 0))
     return age < FORCE_REFRESH_SECONDS
 
@@ -155,7 +168,7 @@ def _is_unchanged(key: str) -> bool:
 def _save_frame_key(key: str) -> None:
     try:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps({"key": key, "ts": time.time()}))
+        STATE_FILE.write_text(json.dumps({"key": key, "ts": time.time(), "boot": _boot_id()}))
     except OSError:
         pass
 

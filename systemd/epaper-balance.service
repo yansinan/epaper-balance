@@ -12,5 +12,8 @@ WorkingDirectory=/home/dr
 Environment=HOME=/home/dr
 Environment=EPD_VERSION=B_V3
 Environment=BALANCE_SERVICE_URL=http://127.0.0.1:4120
+# On boot the snapshot container can take >1 min on the Zero; wait for its
+# /healthz (max 90s) instead of rendering an all-"—" failed frame.
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 45); do curl -fsS --max-time 2 http://127.0.0.1:4120/healthz >/dev/null 2>&1 && exit 0; sleep 2; done; exit 0'
 ExecStart=/usr/bin/python3 /home/dr/epaper-balance/epaper/display.py --once
-TimeoutStartSec=120
+TimeoutStartSec=240
