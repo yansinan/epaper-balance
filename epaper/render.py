@@ -69,7 +69,7 @@ P_MM_VALUE_SIZE = 13
 P_ROW_TOPS = [23, 49, 93, 118, 143, 168]  # DS, MM | row 88 in gap | SF, QW, GM, HR
 # Bump whenever the visual style changes (fonts, positions, masks) so the
 # skip-if-unchanged logic in display.py knows the on-panel frame is stale.
-RENDER_REVISION = "portrait-5"
+RENDER_REVISION = "portrait-6"
 
 NORMAL, WARN, DANGER = 0, 1, 2
 # Same thresholds as dsh-balance's client.js (MONEY_WARN/DANGER, PERCENT_WARN).
@@ -187,10 +187,14 @@ def rows_from_snapshot(snapshot: dict) -> list[tuple[str, str, int]]:
         gm_level = DANGER if gm.get("status") == "failed" else NORMAL
     rows.append(("GM", gm_text, gm_level))
 
-    # Headroom token savings on serverhome (overall forwarded-input ratio).
+    # Headroom new-input compression ratio on serverhome (newInputSavingsPercent);
+    # fall back to the overall savingsPercent only if the new-input field is absent.
     hr = snapshot.get("headroom") or {}
-    if hr.get("status") == "ok" and isinstance(hr.get("savingsPercent"), (int, float)):
-        hr_text = _pct(hr.get("savingsPercent"))
+    hr_value = hr.get("newInputSavingsPercent")
+    if not isinstance(hr_value, (int, float)):
+        hr_value = hr.get("savingsPercent")
+    if hr.get("status") == "ok" and isinstance(hr_value, (int, float)):
+        hr_text = _pct(hr_value)
         hr_level = NORMAL
     else:
         hr_text = "—"

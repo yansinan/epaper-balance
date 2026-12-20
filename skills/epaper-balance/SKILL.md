@@ -74,6 +74,7 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - **改了任何视觉样式（字号/坐标/mask）必须把 `render.py` 的 `RENDER_REVISION` 加一**，否则指纹不变会永远跳过、屏幕停留在旧样式；`--force` 可临时强刷。
 - 首帧或 state 文件缺失会正常刷新；`last-frame.json` 只在刷屏成功后写入。
 - **排查“屏幕很久没更新/数值变了却没刷”**：先 `journalctl -u epaper-balance.service` 看是否 `unchanged, skip display`，再把 `last-frame.json` 里的 rows 和 `curl http://127.0.0.1:4120/api/balance/snapshot` 比——rows 完全一致就是正确跳过（显示用四舍五入后的字符串，如 72.4%→72%，亚精度变化本来不改变画面）。最坏延迟 = 检测到变化后的下一次 tick；timer 现为 3 分钟（此前 10 分钟 + 跳过会让屏幕距上次刷新最长达 ~20 分钟，用户因此要求改 3 分钟）。
+- **某一行偶发 `—` 不是渲染故障**：上游单 provider 一次 `fetch failed` 就会让该行按 `status: failed` 显示红色 `—`，下一 tick（≤3 分钟）会恢复；先用 `curl http://127.0.0.1:4120/api/balance/snapshot` 看当前 `status`，不要改 render.py。排查/验证时不要用 `?refresh=1` 循环压 pi0wh：它绕过所有缓存并让 6 个 provider 同时直连上游，在 Zero 上会制造 `litellm:fetch failed`，把正常服务打成假故障；验证普通路径用不带 `refresh` 的快照即可。
 
 ## 面板物理缺陷与布局约束（不要“修好”它，绕开它）
 
@@ -88,7 +89,8 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - 左侧标签列：`P_LABEL_SIZE=11` 粗体、`P_LABEL_X=2`（墨迹 x3–22）；12px 的 `MM` 宽 24px 会占满 x0–23 并紧贴屏幕边缘被看漏，11px+右移 2px 才有左边距且仍不碰弱带。
 - 标题：10px 粗体、anchor `ma` 画在 `(WIDTH//2, P_TITLE_Y)`（宽 44px → x30–74，左右各留 30px 真正居中，且不碰弱带）；分割线整宽 `(2,18)-(101,18)`，弱带自然断 6px。不要从 x=30 起画线（看起来像标题从中间起头）。
 - `WEAK_ROW_Y=88`：落在 MM 与 SF 之间的空隙（`P_ROW_TOPS=[23,49,93,118,143,168]`，6 行：DS/MM/SF/QW/GM/HR，时钟 y=195）。
-- 数值列宽 72px：16px 字 `93% MG` 占 67px 放得下；MM 两行用 13px。
+- 数值列宽 72px：16px 字 `93% MG` 占 67px 放得下；MM 两行用 13px；6 行挤进竖屏时行距用 23/49/93/118/143/168、时钟 y=195（行间距约 25px，改坐标后必须 PIL 检查各 ink run 不相接）。
+- 第 6 行 `HR` = serverhome Headroom **新输入压缩率**，读快照 `headroom.newInputSavingsPercent`（`ai-balance-service` 的 `headroom` metric provider 从 `/headroom/stats` 取 `tokens.new_input_savings_percent`；总转发输入口径的 `savingsPercent` 仍在 API 里但不显示）。快照里 `headroom` 缺失/失败时该行显示红色 `—`。
 - 改布局后必须程序化验证：`gutter 列墨迹 == 0`、`第 88 行墨迹 == 0`、ink bbox 在画布内。
 - 该弱带在“全白相位”会逐渐消失、全刷结束仍留淡灰线 → 是弱驱动而非断线；实测连续 `Clear`×2 + `display`×2 与 mask 成纯白都不能消除它（最终帧线仍在），所以**不要**把它当可通过多刷/刷白修好的残影去反复重刷。用户接受它与文字轻微重叠（标签右移保证可读即可）。
 - `_mask_weak_channels()` 把 x24–29、x79、y88 强制写成白色（黑白+红平面都做，`EPD_MASK_WEAK=0` 可关）：不向弱驱动列要黑，避免半驱动脏像素；代价是穿过 x79 的字少 1px 列（数值列如需完全避开需缩字号/重排）。

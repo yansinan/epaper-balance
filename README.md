@@ -42,7 +42,7 @@ HR   7.0%
 - SF = StepFun 订阅 Credits 剩余
 - QW = Qwen Token Plan 剩余（MG = Mintgreen 备用账号）
 - GM = Gemini 月度预算剩余（网关未挂 `/spend/gemini` 时显示 —）
-- HR = serverhome Headroom 节省 token 比例（`savingsPercent` = `tokens.savings_percent`，总转发输入口径；`newInputSavingsPercent` 也在快照里但屏上不显示）
+- HR = serverhome Headroom 新输入压缩率（屏上取 `newInputSavingsPercent` = `tokens.new_input_savings_percent`；`savingsPercent` 是总转发输入口径，仅 API 里保留）
 
 ## 硬件与接线
 
