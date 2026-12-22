@@ -4,7 +4,8 @@
 
 **本仓库只负责墨水屏显示**（渲染 + 刷新 + systemd 定时 + 部署）。余额抓取、缓存、凭据与脱敏已经抽到独立的余额快照服务（pi0wh 上的 `ai-balance-service` 容器，`http://127.0.0.1:4120`，源码在 `/home/dr/ai-balance-service`），本仓库只消费它的 `/api/balance/snapshot`，不再包含任何 balance 逻辑、容器或凭据。
 - 快照服务地址默认 `http://127.0.0.1:4120`，可用 `BALANCE_SERVICE_URL` 覆盖；余额服务的部署和运维（DeepSeek/MiniMax/StepFun/Qwen/Gemini 抓取逻辑）见它的仓库/技能，不在本仓库。
-- 第 6 行 `HR` 是**显示侧指标**：由 `display.py` 自己拉 serverhome Headroom 的 `/headroom/stats`（`HEADROOM_STATS_URL`，默认 `https://litellm.tail2e6efb.ts.net/headroom/stats`，超时 `HEADROOM_TIMEOUT` 默认 20s），取 `tokens.new_input_savings_percent` 注入 `snapshot["headroom"]` 供渲染；失败只让 HR 显示 `—`，不影响余额行。`ai-balance-service` 不包含 Headroom。
+- 第 `HR` 行是**显示侧指标**：由 `display.py` 自己拉 serverhome Headroom 的 `/headroom/stats`（`HEADROOM_STATS_URL`，默认 `https://litellm.tail2e6efb.ts.net/headroom/stats`，超时 `HEADROOM_TIMEOUT` 默认 20s），取 `tokens.new_input_savings_percent` 注入 `snapshot["headroom"]` 供渲染；失败只让 HR 显示 `—`，不影响余额行。`ai-balance-service` 不包含 Headroom。
+- **自适应 providers**：行不再写死；按快照里的 provider key 顺序逐个生成（`deepseek→DS, minimax→MM, stepfun→SF, qwen→QW, free→FR, gemini→GM`，未知 id 取前两个字母大写并用通用 formatter），最后附加 HR 行。上游增减 provider（例如新增 `free`）屏上自动跟随；行数变化时竖屏排版自动选字号/行距，始终避开 x24..29 与 y88。
 - `epaper/display.py` 每 3 分钟拉快照 → 与上帧指纹比对（数值/告警等级/布局/渲染版本，不含时钟）→ **没变化就跳过、不碰屏**；有变化才 PIL 渲染并全刷 → 深睡。默认 **竖屏 104×212 布局**（`EPD_LAYOUT=portrait`），设备立起来放。
 - 全刷不做逐帧 `Clear()`（省 ~28s）：每 6 次**实际刷屏**才清底一次（`EPD_CLEAR_EVERY=6`）；数值长期不变时每 24 小时强制刷一次（`EPD_FORCE_REFRESH_SECONDS=86400`），`--force` / `EPD_FORCE=1` 可随时强刷。
 
@@ -29,6 +30,7 @@ MM   5h 14%
      W 82%
 SF   1.2%
 QW   95% MG
+FR   94%
 GM   —
 HR   25%
           01:07
@@ -36,12 +38,13 @@ HR   25%
 
 竖屏排版是为了绕开这块旧面板的物理缺陷（见下节“面板弱通道”）：x=24..29 的弱带正好落在标签列(x2..23)与数值列(31..102)之间的空白竖缝里，y=88 的弱行落在 MM 与 SF 两块之间的空隙。`EPD_LAYOUT=landscape` 可切回旧版 212×104 横屏（默认 `EPD_ROTATE=180` 只对横屏生效，竖屏默认 0）。
 
-排版参数：标题 `LiteLLM` 10px 粗体、按 104px 全宽居中（anchor `ma` 于 x=52，实际墨迹 x30..74，左右各留 30px，不碰弱带）；分割线整宽 x2..101（弱带自然断 6px）；标签 DS/MM/SF/QW/GM/HR 为 11px 粗体、x=2（墨迹 x3..22，左边留 3px 不被屏幕边缘裁字）；数值 16px（MM 两行 13px）。6 行位置 `P_ROW_TOPS=[23,49,93,118,143,168]`，时钟 y=195。修改任何视觉样式后要把 `render.py` 的 `RENDER_REVISION` 加一，否则“无变化跳过”会认为画面未变。
+排版参数：标题 `LiteLLM` 10px 粗体、按 104px 全宽居中（anchor `ma` 于 x=52，实际墨迹 x30..74，左右各留 30px，不碰弱带）；分割线整宽 x2..101（弱带自然断 6px）；标签列 11px 粗体、x=2（墨迹 x3..22），数值 16px（两行值 13px）。**行数与行位置由 `_layout_portrait()` 动态计算**：按快照里的行数从 `PORTRAIT_SCALES` 选能放下的最大字号，把行分成 y=22..86 与 y=91..190 两组（y=88 弱行留空），组内均匀分布；时钟固定在 y=195。实测 6/7/8/9 行都能排下且 row88/gutter 墨迹为 0。修改任何视觉样式后要把 `render.py` 的 `RENDER_REVISION` 加一，否则“无变化跳过”会认为画面未变。
 
 - DS = DeepSeek 账户余额（CNY）
 - MM = MiniMax Token Plan 5 小时 / 周窗口剩余
 - SF = StepFun 订阅 Credits 剩余
 - QW = Qwen Token Plan 剩余（MG = Mintgreen 备用账号）
+- FR = Free 组免费额度剩余（`free` provider，`remainingPercent`）
 - GM = Gemini 月度预算剩余（网关未挂 `/spend/gemini` 时显示 —）
 - HR = serverhome Headroom 新输入压缩率（`display.py` 直接拉 `/headroom/stats` 取 `tokens.new_input_savings_percent`；总转发输入口径的 `savingsPercent` 不看、也不显示）
 
@@ -82,7 +85,7 @@ Waveshare 2.13inch e-Paper HAT —— 这块板背面只印 `2.13inch e-Paper HA
 
 因此布局约束（`render.py` 顶部常量）：
 - 竖屏：`GUTTER_X=(24,30)` 保持空白；所有文字 x 范围避开 24..29（标签 ≤23，数值 ≥31，标题居中落在 30..74）。
-- 竖屏：`WEAK_ROW_Y=88` 落在 MM 与 SF 两个 block 之间的空隙（`P_ROW_TOPS=[23,49,93,118,143,168]`）。
+- 竖屏：`WEAK_ROW_Y=88` 由 `_layout_portrait()` 保证落在上下两组行之间（`P_ROWS_TOP..P_ROWS_UP_BOTTOM` = 22..86，`P_ROWS_LOW_TOP..P_ROWS_BOTTOM` = 91..190）。
 - `_mask_weak_channels()` 默认把 x24–29、x79、y88 在黑白/红两个平面**强制写白**（`EPD_MASK_WEAK=0` 可关），不向弱驱动列要黑；穿过 x79 的字会少 1px 列。
 - 该弱带在全白相位会逐渐消失、全刷结束仍留淡灰线：实测 `Clear`×2 + `display`×2、以及 mask 成纯白都不能消除，所以不必反复重刷；竖屏里它与文字重叠可接受。
 - 8pin 模块没有 MISO，SPI 读寄存器（`0x81`/`0x82` 等）恒为 0。VCOM 实验结论（2026-12-18）：写 `0x82=0x1E`（-1.60V）后红变淡、白变灰、弱线变深，`0x04`（-0.30V）观感与 -1.60V 相同、仍不如默认；不写 `0x82` 的 OTP 默认值最好。**不要写 `0x82`，保持默认**；每次 `reset()` 也会恢复默认。

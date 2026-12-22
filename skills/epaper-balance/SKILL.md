@@ -33,6 +33,7 @@ epaper-balance（此仓库，独立，只做墨水屏）
 
 - 宿主 Python 独占 GPIO/SPI；余额服务是外部独立容器，不归本仓库部署。
 - 数据源：`BALANCE_SERVICE_URL`，默认 `http://127.0.0.1:4120/api/balance/snapshot`（`?refresh=1` 跳缓存）；余额服务是 `ai-balance-service`（`/home/dr/ai-balance-service`，容器名 `ai-balance-service`，healthz: `{"ok":true,"service":"ai-balance-service",...}`）。
+- **分工边界**：`ai-balance-service` 只做余额/配额聚合，**不要往里面加非余额指标**；纯显示侧指标（例如 Headroom 压缩率 HR 行）由本仓库 `display.py` 自己拉取并注入渲染用的 snapshot 副本（`snapshot["headroom"] = fetch_headroom()`）——用户明确要求过 headroom 属于 epaper，不属于 balance service。
 - `deploy.sh` 只 rsync `epaper/` 和装 systemd，**不会**碰 pi 上的 `/home/dr/ai-balance-service`。
 
 ## 常用操作
@@ -66,6 +67,8 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 | `EPD_FORCE_REFRESH_SECONDS` | `86400` | 数值无变化时最多多久强制刷一次（墨水屏至少每日一刷）；`0`=每 tick 都刷 |
 | `EPD_FORCE` | 未设 | `1` 等价于 `--force`，忽略“无变化跳过” |
 | `BALANCE_SERVICE_URL` | `http://127.0.0.1:4120` | 快照服务地址 |
+| `HEADROOM_STATS_URL` | `https://litellm.tail2e6efb.ts.net/headroom/stats` | HR 行数据源；`display.py` 自己拉，取 `tokens.new_input_savings_percent`（新输入压缩率，不是总转发口径的 `savings_percent`）；失败只打 `HEADROOM_WARN` 并让 HR 显示 `—` |
+| `HEADROOM_TIMEOUT` | `20` | 拉 Headroom stats 的超时秒数（pi Zero 上 Python urllib 实测可用；`/headroom/stats` 约 64KB） |
 
 ### 无变化跳过刷新（省屏闪）
 
@@ -86,11 +89,11 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 
 因此竖屏布局（`render.py` 常量）：
 - `GUTTER_X=(24,30)`：x=24..29 必须保持空白（标签列 x≤23，数值从 x=31 起）。
-- 左侧标签列：`P_LABEL_SIZE=11` 粗体、`P_LABEL_X=2`（墨迹 x3–22）；12px 的 `MM` 宽 24px 会占满 x0–23 并紧贴屏幕边缘被看漏，11px+右移 2px 才有左边距且仍不碰弱带。
+- 左侧标签列：`P_LABEL_X=2` 粗体（默认 11px，行数多时随 `PORTRAIT_SCALES` 自动缩小；墨迹约 x3–22）；12px 的 `MM` 宽 24px 会占满 x0–23 并紧贴屏幕边缘被看漏，11px+右移 2px 才有左边距且仍不碰弱带。
 - 标题：10px 粗体、anchor `ma` 画在 `(WIDTH//2, P_TITLE_Y)`（宽 44px → x30–74，左右各留 30px 真正居中，且不碰弱带）；分割线整宽 `(2,18)-(101,18)`，弱带自然断 6px。不要从 x=30 起画线（看起来像标题从中间起头）。
-- `WEAK_ROW_Y=88`：落在 MM 与 SF 之间的空隙（`P_ROW_TOPS=[23,49,93,118,143,168]`，6 行：DS/MM/SF/QW/GM/HR，时钟 y=195）。
-- 数值列宽 72px：16px 字 `93% MG` 占 67px 放得下；MM 两行用 13px；6 行挤进竖屏时行距用 23/49/93/118/143/168、时钟 y=195（行间距约 25px，改坐标后必须 PIL 检查各 ink run 不相接）。
-- 第 6 行 `HR` = serverhome Headroom **新输入压缩率**：`epaper/display.py` 的 `fetch_headroom()` 直接拉 `HEADROOM_STATS_URL`（默认 `https://litellm.tail2e6efb.ts.net/headroom/stats`，超时 `HEADROOM_TIMEOUT=20s`），取 `tokens.new_input_savings_percent` 注入 `snapshot["headroom"] = {"status":"ok","newInputSavingsPercent":...}`；失败只打 `HEADROOM_WARN` 并让该行显示红色 `—`，不影响余额帧。**`ai-balance-service` 不负责 Headroom**（2026-12-20 用户明确要求把 headroom 放回 epaper 仓库）。
+- `WEAK_ROW_Y=88`：`_layout_portrait()` 把行分成 22..86 与 91..190 两段，永远留空 y=88；6/7/8/9 行均实测 row88/gutter 墨迹为 0。
+- 自适应行：`rows_from_snapshot()` 按快照 key 顺序生成行（`PROVIDER_LABELS`: deepseek→DS, minimax→MM, stepfun→SF, qwen→QW, free→FR, gemini→GM；未知 id 取前两个字母大写），通用 formatter 依次尝试 `remainingPercent`→`remaining/available/total`→`wallets`→`models/session+weekly`，最后追加 HR 行。**新增 provider 时不必改 epaper**（想更好看可往 `PROVIDER_LABELS` 加两字母标签）。
+- 数值列宽 72px：16px 字 `93% MG` 占 67px 放得下；两行值（含 `"  "` 的值，如 MM）用 13px；行数多时 `PORTRAIT_SCALES` 自动缩小字号并按段均匀分布（行间距至少 min_gap，最大 10px）。
 - 改布局后必须程序化验证：`gutter 列墨迹 == 0`、`第 88 行墨迹 == 0`、ink bbox 在画布内。
 - 该弱带在“全白相位”会逐渐消失、全刷结束仍留淡灰线 → 是弱驱动而非断线；实测连续 `Clear`×2 + `display`×2 与 mask 成纯白都不能消除它（最终帧线仍在），所以**不要**把它当可通过多刷/刷白修好的残影去反复重刷。用户接受它与文字轻微重叠（标签右移保证可读即可）。
 - `_mask_weak_channels()` 把 x24–29、x79、y88 强制写成白色（黑白+红平面都做，`EPD_MASK_WEAK=0` 可关）：不向弱驱动列要黑，避免半驱动脏像素；代价是穿过 x79 的字少 1px 列（数值列如需完全避开需缩字号/重排）。
@@ -115,7 +118,8 @@ cd /home/dr/workspace-hermes/epaper-balance && ./scripts/deploy.sh
 - 本仓库的优化优先级是**缩短刷新耗时 / 减少无谓闪烁**（无变化跳过 + 每 6 次实际刷屏才清底，已上线），不是增加显示花样；任何改动后按“修改后的验收顺序”走预览 + systemd 实测。
 - 改 timer 周期（如 10min→3min）后必须 `sudo systemctl daemon-reload && sudo systemctl restart epaper-balance.timer`；`enable --now` 对已 active 的 timer 不重排周期（脚本 `deploy.sh` 已改为 restart）。改完必须核对 **`systemctl list-timers epaper-balance.timer` 的 NEXT 不是 `-`**，以及 `systemctl show epaper-balance.timer -p NextElapseUSecMonotonic` 不是 `infinity`——timer 可能 `ActiveState=active` 却再也不触发（旧 `OnUnitActiveSec` 遇时钟跳变的坑）；timer 刚 restart 时若 OnBootSec 已过期会立刻触发一次、服务跑完后再接上 `OnCalendar=*:0/3`，所以 NEXT 要在服务结束后再看。
 - **Raspberry Pi 持久化 journal 的坑**：Raspberry Pi OS 自带 `/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf` 把 `Storage=volatile`，所以掉电/重启后上一轮日志全丢。要留证据：写 `/etc/systemd/journald.conf.d/99-persistent.conf`（`[Journal]` + `Storage=persistent` + `SystemMaxUse=30M`），`mkdir -p /var/log/journal/$(cat /etc/machine-id)`、`systemd-tmpfiles --create --prefix /var/log/journal`、`systemctl restart systemd-journald`，然后 **`journalctl --flush`**（否则仍只写 `/run/log/journal`，`journalctl --header` 的 File path 还是 /run），确认 File path 变成 `/var/log/journal/...`。
-- **屏幕空白/没数值先确认 pi0wh 在线**：`ping`/`ssh 192.168.1.79` 失败、tailscale `status --json` 的 `LastSeen` 停在一段时间前 → 是整机/网络离线，不是显示代码问题，别改 display.py。三色屏双稳态：正常停机/断电会保留最后一帧；若呈空白，多为在 `Clear()` 之后、`display()` 之前掉电或卡死。恢复供电后先查 `journalctl -b -1 -u epaper-balance.service` 与 `dmesg`（undervoltage、mmc/SD I/O、RTL8188 无线、OOM）再下结论。
+- **屏幕空白/显示错误帧先分清“整机断电 / WiFi 出网断 / 余额服务 503”**：`ai-balance-service` 在所有 provider 都失败时按设计返回 **HTTP 503**（`server.mjs`: `anyOk ? 200 : 503`），`display.py` 会把它渲染成错误帧；同一错误帧之后每 3 分钟会打印 `ERROR HTTPError: HTTP Error 503` + `unchanged, skip display`。先看 `journalctl -b -1 -u epaper-balance.service`：若整夜仍有每 3 分钟的 tick，说明 **pi 本身活着、是出网断了**（rtl8192cu USB WiFi 会静默卡死：NetworkManager 整夜无断线日志，关联看着还在但 route/IP 丢失，tailscale 之后报 `network is unreachable` / `Rebind; defIf="", ips=[]`），不是 display/render 的 bug；真正断电则 journal 在断电点直接停止。不要用“ping 不通 = 整机没电”下结论；恢复后先读持久化 journal 再动手。三色屏双稳态保留最后一帧，空白多为 `Clear()` 后、`display()` 前掉电/卡死。
+- **pi0wh WiFi 防卡死（rtl8192cu）**：已装 `/usr/local/sbin/wifi-watchdog.sh` + `wifi-watchdog.timer`（每 2 分钟 ping 网关 `192.168.1.1`；失败→`nmcli device disconnect wlan0` + `nmcli connection up Kino`，仍失败→`modprobe -r rtl8192cu && modprobe rtl8192cu` 再连；日志 `journalctl -u wifi-watchdog.service`）。NetworkManager 连接 `Kino` 设 `802-11-wireless.powersave 2`（disable）与 `connection.autoconnect-retries 0`（forever）。已排除 USB 自动挂起（wifi 设备 `power/control=on`）与欠压（`vcgencmd get_throttled=0x0`）。检查：`systemctl list-timers wifi-watchdog.timer`、`nmcli -f 802-11-wireless.powersave,connection.autoconnect-retries connection show Kino`。
 - 余额服务（不是“余额头像”）：pi0wh 是主（`/home/dr/ai-balance-service`，容器 `ai-balance-service`，`node:20-alpine`），x1tablet 是 nginx `ai_balance_pool` 的 backup（`~/workspace/ai-balance-service`，注意其 git 工作分支是 `feat/ai-balance-service`，不是 `main`）；x1 的 `.env` 开着 `BALANCE_ACCESS_LOG=1` 用于计数，详见 `litellm-gateway-ops` 的 `references/provider-quota-and-budget-routing.md`。
 - `/spend/gemini` 当前网关未放行 → GM 行显示 `—`（由余额服务侧修复后自动显示）。
 - pi0wh 无 CJK 字体，界面全 ASCII。

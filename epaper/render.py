@@ -63,13 +63,16 @@ P_TITLE_Y = 2
 P_RULE_Y = 18
 P_CLOCK_Y = 195
 P_TITLE_SIZE = 10
-P_LABEL_SIZE = 11
-P_VALUE_SIZE = 16
-P_MM_VALUE_SIZE = 13
-P_ROW_TOPS = [23, 49, 93, 118, 143, 168]  # DS, MM | row 88 in gap | SF, QW, GM, HR
-# Bump whenever the visual style changes (fonts, positions, masks) so the
-# skip-if-unchanged logic in display.py knows the on-panel frame is stale.
-RENDER_REVISION = "portrait-7"
+RENDER_REVISION = "portrait-8"
+
+# Portrait body region (between the rule at y=18 and the clock at y=195).
+# Rows are laid out dynamically by _layout_portrait() to fit however many
+# providers the upstream snapshot contains, split around the weak gate row
+# y=88 so no glyph ever touches it.
+P_ROWS_TOP = 22
+P_ROWS_UP_BOTTOM = 86
+P_ROWS_LOW_TOP = 91
+P_ROWS_BOTTOM = 190
 
 NORMAL, WARN, DANGER = 0, 1, 2
 # Same thresholds as dsh-balance's client.js (MONEY_WARN/DANGER, PERCENT_WARN).
@@ -124,71 +127,107 @@ def _money_severity(amount) -> int:
     return NORMAL
 
 
-def rows_from_snapshot(snapshot: dict) -> list[tuple[str, str, int]]:
-    """One (label, value, severity) row per provider, mirroring dsh-balance."""
-    rows: list[tuple[str, str, int]] = []
+PROVIDER_LABELS = {
+    "deepseek": "DS",
+    "minimax": "MM",
+    "stepfun": "SF",
+    "qwen": "QW",
+    "free": "FR",
+    "gemini": "GM",
+}
 
-    # DeepSeek: account balance in CNY (wallets array)
-    ds = snapshot.get("deepseek") or {}
-    ds_text, ds_level = "—", NORMAL
-    if ds.get("status") == "ok" and ds.get("wallets"):
-        wallet = ds["wallets"][0]
-        ds_text = _money(wallet.get("total"), wallet.get("currency", "CNY"))
-        ds_level = _money_severity(wallet.get("total"))
-    elif ds.get("status") == "failed":
-        ds_level = DANGER
-    rows.append(("DS", ds_text, ds_level))
 
-    # MiniMax: 5h + weekly Token Plan windows, or a pay-as-you-go balance
-    mm = snapshot.get("minimax") or {}
-    mm_text, mm_level = "—", NORMAL
-    if mm.get("status") == "ok":
-        if mm.get("kind") == "balance":
-            mm_text = _money(mm.get("available"), mm.get("currency", "USD"))
-        elif mm.get("models"):
-            model = mm["models"][0]
+def _label_for(provider_id: str) -> str:
+    if provider_id in PROVIDER_LABELS:
+        return PROVIDER_LABELS[provider_id]
+    letters = "".join(ch for ch in str(provider_id) if ch.isalnum()).upper()
+    return letters[:2] or "??"
+
+
+def _failed_level(entry: dict) -> int:
+    return DANGER if entry.get("status") == "failed" else NORMAL
+
+
+def _provider_row(provider_id: str, entry: dict) -> tuple[str, int]:
+    """Format one provider object from the snapshot into (value, severity)."""
+    status = entry.get("status")
+
+    if provider_id == "deepseek":
+        if status == "ok" and entry.get("wallets"):
+            wallet = entry["wallets"][0]
+            return (
+                _money(wallet.get("total"), wallet.get("currency", "CNY")),
+                _money_severity(wallet.get("total")),
+            )
+        return "—", _failed_level(entry)
+
+    if provider_id == "minimax":
+        if status == "ok":
+            if entry.get("kind") == "balance":
+                return _money(entry.get("available"), entry.get("currency", "USD")), _money_severity(entry.get("available"))
+            if entry.get("models"):
+                model = entry["models"][0]
+                session = (model.get("session") or {}).get("remainingPercent")
+                weekly = (model.get("weekly") or {}).get("remainingPercent")
+                return (
+                    f"5h {_pct(session)}  W {_pct(weekly)}",
+                    max(_percent_severity(session), _percent_severity(weekly)),
+                )
+        return "—", _failed_level(entry)
+
+    if provider_id == "qwen":
+        if status == "ok":
+            remaining = entry.get("remainingPercent")
+            if isinstance(remaining, (int, float)):
+                text = _pct(remaining)
+                if entry.get("account") == "mintgreen":
+                    text += " MG"
+                return text, _percent_severity(remaining)
+        return "—", _failed_level(entry)
+
+    # stepfun, free and any other percentage-based provider
+    if status == "ok":
+        remaining = entry.get("remainingPercent")
+        if isinstance(remaining, (int, float)):
+            return _pct(remaining), _percent_severity(remaining)
+        # generic monetary fallback
+        for key in ("remaining", "available", "total"):
+            value = entry.get(key)
+            if isinstance(value, (int, float)):
+                return _money(value, entry.get("currency", "CNY")), _money_severity(value)
+        if entry.get("wallets"):
+            wallet = entry["wallets"][0]
+            return (
+                _money(wallet.get("total"), wallet.get("currency", "CNY")),
+                _money_severity(wallet.get("total")),
+            )
+        if entry.get("models"):
+            model = entry["models"][0]
             session = (model.get("session") or {}).get("remainingPercent")
             weekly = (model.get("weekly") or {}).get("remainingPercent")
-            mm_text = f"5h {_pct(session)}  W {_pct(weekly)}"
-            mm_level = max(_percent_severity(session), _percent_severity(weekly))
-    elif mm.get("status") == "failed":
-        mm_level = DANGER
-    rows.append(("MM", mm_text, mm_level))
+            if isinstance(session, (int, float)) or isinstance(weekly, (int, float)):
+                return (
+                    f"5h {_pct(session)}  W {_pct(weekly)}",
+                    max(_percent_severity(session), _percent_severity(weekly)),
+                )
+        return "—", NORMAL
+    return "—", _failed_level(entry)
 
-    # StepFun: subscription credits remaining
-    sf = snapshot.get("stepfun") or {}
-    if sf.get("status") == "ok":
-        sf_text = _pct(sf.get("remainingPercent"))
-        sf_level = _percent_severity(sf.get("remainingPercent"))
-    else:
-        sf_text = "—"
-        sf_level = DANGER if sf.get("status") == "failed" else NORMAL
-    rows.append(("SF", sf_text, sf_level))
 
-    # Qwen: Token Plan windows (min of 5h/week/month); mark the Mintgreen account
-    qw = snapshot.get("qwen") or {}
-    if qw.get("status") == "ok":
-        qw_text = _pct(qw.get("remainingPercent"))
-        qw_level = _percent_severity(qw.get("remainingPercent"))
-        if qw.get("account") == "mintgreen":
-            qw_text += " MG"
-    else:
-        qw_text = "—"
-        qw_level = DANGER if qw.get("status") == "failed" else NORMAL
-    rows.append(("QW", qw_text, qw_level))
+def rows_from_snapshot(snapshot: dict) -> list[tuple[str, str, int]]:
+    """Derive one (label, value, severity) row per upstream provider, in the
+    order the snapshot supplies them, then append the local HR metric row."""
+    rows: list[tuple[str, str, int]] = []
+    for provider_id, entry in snapshot.items():
+        if provider_id in ("fetchedAt", "headroom"):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        value, level = _provider_row(provider_id, entry)
+        rows.append((_label_for(provider_id), value, level))
 
-    # Gemini: month budget remaining (no provider balance endpoint exists)
-    gm = snapshot.get("gemini") or {}
-    if gm.get("status") == "ok":
-        gm_text = _money(gm.get("remaining"), gm.get("currency", "CNY"))
-        gm_level = _money_severity(gm.get("remaining"))
-    else:
-        gm_text = "—"
-        gm_level = DANGER if gm.get("status") == "failed" else NORMAL
-    rows.append(("GM", gm_text, gm_level))
-
-    # Headroom new-input compression ratio on serverhome (newInputSavingsPercent);
-    # fall back to the overall savingsPercent only if the new-input field is absent.
+    # Headroom new-input compression ratio on serverhome (injected by display.py;
+    # fall back to savingsPercent only if the new-input field is absent).
     hr = snapshot.get("headroom") or {}
     hr_value = hr.get("newInputSavingsPercent")
     if not isinstance(hr_value, (int, float)):
@@ -214,13 +253,96 @@ def _fetched_clock(snapshot: dict) -> str:
     return datetime.now().strftime("%H:%M")
 
 
-def _draw_text(black_draw, red_draw, xy, text, font, level) -> None:
+def _draw_text(black_draw, red_draw, xy, text, font, level, anchor=None) -> None:
+    kwargs = {"anchor": anchor} if anchor else {}
     if level == NORMAL:
-        black_draw.text(xy, text, font=font, fill=0)
+        black_draw.text(xy, text, font=font, fill=0, **kwargs)
     elif level == WARN:
-        red_draw.text(xy, text, font=font, fill=0)
+        red_draw.text(xy, text, font=font, fill=0, **kwargs)
     else:
-        red_draw.text(xy, text, font=font, fill=0)
+        red_draw.text(xy, text, font=font, fill=0, **kwargs)
+
+
+PORTRAIT_SCALES = (
+    # (label_size, value_size, two_line_size, min_gap)
+    (11, 16, 13, 3),
+    (10, 15, 12, 2),
+    (10, 14, 12, 2),
+    (9, 13, 11, 2),
+    (9, 12, 10, 1),
+    (8, 11, 9, 1),
+    (8, 10, 9, 1),
+    (7, 9, 8, 1),
+)
+
+
+def _text_height(font) -> int:
+    try:
+        bbox = font.getbbox("Ag")
+        return max(1, bbox[3] - bbox[1])
+    except Exception:  # noqa: BLE001 - fall back for bitmap fonts
+        return 10
+
+
+def _spread_positions(indices, heights, top, bottom, min_gap):
+    if not indices:
+        return {}
+    total_h = sum(heights[i] for i in indices)
+    gaps = len(indices) - 1
+    region_h = bottom - top + 1
+    if gaps > 0:
+        gap = min(10.0, max(float(min_gap), (region_h - total_h) / gaps))
+        block = total_h + gap * gaps
+        cur = top + max(0.0, (region_h - block) / 2)
+        positions = {}
+        for i in indices:
+            positions[i] = int(round(cur))
+            cur += heights[i] + gap
+        return positions
+    return {indices[0]: int(round(top + max(0.0, (region_h - total_h) / 2)))}
+
+
+def _layout_portrait(rows):
+    """Pick fonts and y positions to fit any row count, keeping row 88 empty."""
+    n = len(rows)
+    if n == 0:
+        return [], {}
+    splits = list(range(1, n)) if n > 1 else [1]
+    for label_size, value_size, small_size, min_gap in PORTRAIT_SCALES:
+        label_font = _font(FONT_BOLD, label_size)
+        value_font = _font(FONT_REG, value_size)
+        small_font = _font(FONT_REG, small_size)
+        label_h = _text_height(label_font)
+        value_h = _text_height(value_font)
+        small_h = _text_height(small_font)
+        heights = [2 * small_h + 2 if "  " in value else max(value_h, label_h) for _, value, _ in rows]
+        for k in splits:
+            up_need = sum(heights[:k]) + min_gap * max(0, k - 1)
+            low_need = sum(heights[k:]) + min_gap * max(0, n - k - 1)
+            if up_need > P_ROWS_UP_BOTTOM - P_ROWS_TOP + 1 or low_need > P_ROWS_BOTTOM - P_ROWS_LOW_TOP + 1:
+                continue
+            positions = {}
+            positions.update(_spread_positions(list(range(0, k)), heights, P_ROWS_TOP, P_ROWS_UP_BOTTOM, min_gap))
+            positions.update(_spread_positions(list(range(k, n)), heights, P_ROWS_LOW_TOP, P_ROWS_BOTTOM, min_gap))
+            return [(positions[i], heights[i]) for i in range(n)], {
+                "label": label_font,
+                "value": value_font,
+                "small": small_font,
+                "small_h": small_h,
+            }
+    # Extreme row count: compact fallback with the smallest fonts, clipped to region.
+    label_font = _font(FONT_BOLD, 7)
+    value_font = _font(FONT_REG, 9)
+    small_font = _font(FONT_REG, 8)
+    heights = [max(_text_height(value_font), _text_height(label_font)) for _ in rows]
+    positions = []
+    y = P_ROWS_TOP
+    for i, h in enumerate(heights):
+        if y + h > P_ROWS_UP_BOTTOM and y <= P_ROWS_UP_BOTTOM:
+            y = P_ROWS_LOW_TOP
+        positions.append((min(y, P_ROWS_BOTTOM - h), h))
+        y += h + 1
+    return positions, {"label": label_font, "value": value_font, "small": small_font, "small_h": _text_height(small_font)}
 
 
 def _render_portrait(snapshot: dict) -> tuple[Image.Image, Image.Image]:
@@ -230,9 +352,6 @@ def _render_portrait(snapshot: dict) -> tuple[Image.Image, Image.Image]:
     red_draw = ImageDraw.Draw(red)
 
     title_font = _font(FONT_BOLD, P_TITLE_SIZE)
-    label_font = _font(FONT_BOLD, P_LABEL_SIZE)
-    value_font = _font(FONT_REG, P_VALUE_SIZE)
-    mm_font = _font(FONT_REG, P_MM_VALUE_SIZE)
 
     # Title centred on the full 104px canvas (bold 10 "LiteLLM" is 44px wide →
     # x 30..74, which stays clear of the x24..29 weak gutter).
@@ -242,16 +361,26 @@ def _render_portrait(snapshot: dict) -> tuple[Image.Image, Image.Image]:
     clock_font = _font(FONT_REG, 10)
     black_draw.text((WIDTH - P_MARGIN, P_CLOCK_Y), _fetched_clock(snapshot), font=clock_font, fill=0, anchor="ra")
 
-    for index, (label, value, level) in enumerate(rows_from_snapshot(snapshot)):
-        top = P_ROW_TOPS[index]
-        black_draw.text((P_LABEL_X, top + 6), label, font=label_font, fill=0)
-        if label == "MM" and " " in value:
-            # two windows: "5h 93%  W 80%" -> one window per line
-            first, second = value.split("  ", 1) if "  " in value else value.rsplit(" ", 1)
-            _draw_text(black_draw, red_draw, (P_VALUE_X, top + 1), first.strip(), mm_font, level)
-            _draw_text(black_draw, red_draw, (P_VALUE_X, top + 16), second.strip(), mm_font, level)
+    rows = rows_from_snapshot(snapshot)
+    layout, fonts = _layout_portrait(rows)
+    if not fonts:
+        return black, red
+    label_font = fonts["label"]
+    value_font = fonts["value"]
+    small_font = fonts["small"]
+    small_h = fonts["small_h"]
+
+    for (label, value, level), (top, height) in zip(rows, layout):
+        black_draw.text((P_LABEL_X, top + height / 2), label, font=label_font, fill=0, anchor="lm")
+        if "  " in value:
+            # two lines, e.g. MM: "5h 93%  W 80%"
+            first, second = value.split("  ", 1)
+            y1 = top + small_h / 2
+            y2 = top + small_h + 2 + small_h / 2
+            _draw_text(black_draw, red_draw, (P_VALUE_X, y1), first.strip(), small_font, level, anchor="lm")
+            _draw_text(black_draw, red_draw, (P_VALUE_X, y2), second.strip(), small_font, level, anchor="lm")
         else:
-            _draw_text(black_draw, red_draw, (P_VALUE_X, top + 1), value, value_font, level)
+            _draw_text(black_draw, red_draw, (P_VALUE_X, top + height / 2), value, value_font, level, anchor="lm")
 
     return black, red
 
@@ -262,23 +391,31 @@ def _render_landscape(snapshot: dict) -> tuple[Image.Image, Image.Image]:
     black_draw = ImageDraw.Draw(black)
     red_draw = ImageDraw.Draw(red)
 
+    rows = rows_from_snapshot(snapshot)
+    n = max(1, len(rows))
+    if n <= 6:
+        row_size, step = ROW_FONT_SIZE, ROW_STEP
+    else:
+        step = max(9, (HEIGHT - ROW_TOP - 2) // n)
+        row_size = max(8, step - 1)
     title_font = _font(FONT_BOLD, TITLE_FONT_SIZE)
-    label_font = _font(FONT_BOLD, ROW_FONT_SIZE)
-    value_font = _font(FONT_REG, ROW_FONT_SIZE)
+    label_font = _font(FONT_BOLD, row_size)
+    value_font = _font(FONT_REG, row_size)
 
     black_draw.text((LABEL_X, 1), "LiteLLM Balance", font=title_font, fill=0)
     black_draw.text((WIDTH - 3, 1), _fetched_clock(snapshot), font=title_font, fill=0, anchor="ra")
     black_draw.line([(2, RULE_Y), (WIDTH - 3, RULE_Y)], fill=0, width=1)
 
-    for index, (label, value, level) in enumerate(rows_from_snapshot(snapshot)):
-        y = ROW_TOP + index * ROW_STEP
+    for index, (label, value, level) in enumerate(rows):
+        y = ROW_TOP + index * step
         black_draw.text((LABEL_X, y), label, font=label_font, fill=0)
+        text = value.replace("  ", " ")
         if level == NORMAL:
-            black_draw.text((VALUE_X, y), value, font=value_font, fill=0)
+            black_draw.text((VALUE_X, y), text, font=value_font, fill=0)
         elif level == WARN:
-            red_draw.text((VALUE_X, y), value, font=value_font, fill=0)
+            red_draw.text((VALUE_X, y), text, font=value_font, fill=0)
         else:
-            red_draw.text((VALUE_X, y), value, font=label_font, fill=0)
+            red_draw.text((VALUE_X, y), text, font=label_font, fill=0)
 
     return black, red
 
@@ -301,7 +438,7 @@ def _mask_weak_channels(image: Image.Image) -> Image.Image:
 
 
 def render_planes(snapshot: dict) -> tuple[Image.Image, Image.Image]:
-    """Draw the 5-provider board as 1-bit (black plane, red plane) images."""
+    """Draw all provider rows in the snapshot (+ HR) as 1-bit planes."""
     if LAYOUT == "portrait":
         black, red = _render_portrait(snapshot)
         return _mask_weak_channels(black), _mask_weak_channels(red)
